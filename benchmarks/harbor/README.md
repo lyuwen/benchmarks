@@ -33,8 +33,14 @@ explicitly instead of silently ignored.
 * Single-step tasks: `task.toml`, `instruction.md`, `environment/`, `tests/`.
 * `[environment].docker_image` (prebuilt) **or** a single-container
   `environment/Dockerfile` build (build context = `environment/`).
-* Linux containers only; shared verifier (the verifier runs in the agent's
-  container); top-level `artifacts` collection.
+* Linux containers only; **shared** verifier (in the agent's container) or
+  **separate** verifier sandbox (a fresh container driven via `docker exec`,
+  with `/logs/verifier` + `/logs/artifacts` bind-mounted from the host);
+* top-level `artifacts` collection, `[[verifier.collect]]` hooks (Pier /
+  post-v0.9.0 dialect), and host→verifier artifact handoff;
+* network policy: `public` everywhere; `no-network` verifier sandboxes
+  (`--network none`); `no-network` *agent* phases are parsed but rejected by
+  `harbor-infer` until the egress-control (network-modes) backend is merged.
 * Effective working directory = `[environment].workdir`, else the image
   `WORKDIR`, else `/` (Harbor's `exec -w` semantics).
 * `[environment].env` (with `${VAR}` / `${VAR:-default}` resolution),
@@ -49,14 +55,14 @@ Rejected before any worker starts (clear error, never silently relaxed):
 | Feature | Reason |
 |---|---|
 | `[[steps]]` | Multi-step rollout/rollup is Phase 2. |
-| `[verifier].environment_mode = "separate"` / `[verifier.environment]` | Separate verifier sandbox + artifact handoff is Phase 2. |
 | `environment/docker-compose.yaml` | Compose/multi-container environments are unsupported. |
 | Windows (`environment.os`) | Linux `bash -c` execution is assumed. |
 | GPU/TPU requests | Local Docker adapter is CPU-only. |
 | `mcp_servers`, `skills_dir`, custom `mounts_json` | Not implemented by this harness. |
 | `network_mode != "public"`, `allowed_hosts`, `allow_internet = false` | The injected agent server must stay reachable over a published port. |
 | `[agent].user` other than root | The injected agent server cannot switch users for tool execution. |
-| `[[verifier.collect]]` | Post-v0.9.0 collection hooks are not part of the pinned contract. |
+| `no-network` **agent** phase | Needs the egress-control backend (network-modes work); separate verifier `no-network` is supported. |
+| `allowlist` network mode / `allowed_hosts` | Network allowlists are not implemented. |
 | schema version outside `1.0`–`1.4` | Not a declared supported schema. |
 
 Unsupported combinations are rejected at load time or CLI preflight, before the
@@ -91,7 +97,7 @@ Key options:
 | Option | Meaning |
 |---|---|
 | `--tasks-path` | Individual task directory or dataset root. Discovery is recursive so nested subsets work (a deliberate superset of Harbor v0.9.0, which only reads one level). |
-| `--docker-image-prefix` | Prepended to *bare* `docker_image` references, e.g. a local mirror. Already-qualified references (registry host or digest) are untouched. Never hard-coded. |
+| `--docker-image-prefix` | Rewrites the task image reference to a registry/namespace (see below), e.g. a local mirror. Never hard-coded. |
 | `--agent-plugin-image` | Image providing the `/agent-server` volume injected into task images (also `AGENT_PLUGIN_IMAGE`). |
 | `--select` | Text file of instance ids (one per line, `#` comments) or dataset-relative paths. Applied **after** path sorting and **before** `--n-limit`. |
 | `--n-limit` | Number of tasks to keep after selection (`0` = all). |
@@ -102,6 +108,26 @@ Key options:
 | `--agent-timeout`, `--verifier-timeout` | Job-level overrides of the task budgets (also useful for smoke tests). |
 | `--workspace-memory-limit` | Fallback Docker memory limit when a task omits `memory_mb` (default `14g`, `HARBOR_WORKSPACE_MEMORY_LIMIT`). |
 | `HARBOR_WORKSPACE_STARTUP_TIMEOUT` | Seconds to wait for the injected agent server health endpoint (default `180`). |
+
+### Image registry prefix
+
+`--docker-image-prefix` is a runtime mirror selector; it **swaps** the registry
+portion of each `[environment].docker_image` instead of blindly prepending, so
+already-qualified references are redirected too:
+
+| Task `docker_image` | `--docker-image-prefix` | Resolved image |
+|---|---|---|
+| `aweaiteam/calibforge:tag` | `mirror.example.org` | `mirror.example.org/aweaiteam/calibforge:tag` |
+| `public.ecr.aws/d3j8x8q7/swe-bench-202605:tag` | `mirror.example.org` | `mirror.example.org/d3j8x8q7/swe-bench-202605:tag` |
+| `public.ecr.aws/d3j8x8q7/swe-bench-202605:tag` | `mirror.example.org/team` | `mirror.example.org/team/swe-bench-202605:tag` |
+| `docker.io/xiaomimimo/mimo@sha256:…` | `mirror.example.org` | `mirror.example.org/xiaomimimo/mimo@sha256:…` |
+
+Repository names are lowercased; tags and digests are preserved verbatim. The
+same rewrite is applied to `[verifier.environment].docker_image`, and when a
+verifier image is built from `tests/Dockerfile` its `FROM <task image>` line is
+rewritten to the mirrored task image so the build does not fall back to the
+original registry. Images built from `environment/Dockerfile` are local
+(`harbor-task/...`) and unaffected.
 
 The one supported workspace backend is local Docker (`--workspace docker`);
 `flex`, `remote`, and the SDK's 14 GB hardcoded memory path are not used.
@@ -139,6 +165,18 @@ The one supported workspace backend is local Docker (`--workspace docker`);
    `(/tests/test.sh) > /logs/verifier/test-stdout.txt 2>&1` via `bash -c` in
    the effective working directory, with the resolved `[verifier].env` and
    `[verifier].user` and the `[verifier].timeout_sec` budget.
+7. **Verifier (separate).** For `[verifier].environment_mode = "separate"` the
+   agent container is stopped after the conversation archive and artifact
+   collection, then a fresh verifier container runs: its image comes from
+   `[verifier.environment].docker_image`, a build of `tests/Dockerfile` (tests
+   baked in, `FROM` rewritten to the mirrored task image), or a copy of the task
+   image (tests uploaded). The container honors `[verifier.environment]`
+   cpus/memory and its network mode (DeepSWE uses `--network none`), binds
+   `/logs/verifier` and `/logs/artifacts` from the trial directory, receives
+   non-convention artifacts at their original paths, and executes the same
+   verifier command as shared mode. Collect hooks (`[[verifier.collect]]`) run
+   in the agent container *before* artifact collection; a failed hook is
+   surfaced as a verifier error (raw reward preserved).
 7. **Rewards.** `/logs/verifier/reward.json` takes precedence over
    `/logs/verifier/reward.txt` (Harbor parity). Rewards may be named and
    fractional; zero is a valid score. The verifier exit code does **not** gate
@@ -176,6 +214,8 @@ shape:
 {
   "verifier": {
     "status": "scored | verifier_error | verifier_timeout | unscored",
+    "mode": "shared | separate",
+    "image": "mirror/verifier:tag",
     "reward": 1.0,
     "rewards": {"reward": 1.0},
     "error": null,
@@ -262,7 +302,7 @@ Later dataset gates (not part of the initial delivery):
 
 | Gate | Status |
 |---|---|
-| DeepSWE | Requires Phase 2 (separate verifier sandbox, `[[verifier.collect]]` dialect, named rewards, infrastructure-error accounting). |
+| DeepSWE | Loader/verifier core is supported (all 113 tasks load: separate verifier, baked `tests/Dockerfile`, collect hook, named rewards, artifact handoff). Blocked on the `no-network` **agent** phase (network-modes backend) plus the DeepSWE dataset profile (`-1` crash sentinel, git-finalize before collect, oracle/no-op parity vs pinned Pier). |
 | SWE-bench Pro V2 | Pin a separate V2 checkout; reproduce offline agent phase + fresh-sandbox patch replay. |
 | Converted MiMo Code / Terminal | Loader/workspace support exists (schema 1.4, workdir, healthcheck, verifier user); compare a sample against the reference job before claiming parity. |
 
@@ -354,23 +394,34 @@ uv run pre-commit run --files benchmarks/harbor/**/*.py benchmarks/utils/fake_us
 * Secrets in `[environment].env` / `[verifier].env` are recorded by key name in
   `effective_settings`, not by value.
 
-## Phase 2 (not implemented)
+## Phase 2 progress
 
-Separate verifier sandboxes with artifact handoff, `[[verifier.collect]]`
-collection hooks, multi-step tasks, compose environments, non-public network
-modes, non-root agent users, replay/regrade grading, and Harbor-aware
-critic/retry policies (verifier-driven retries, best-of-k, pass@k). The record
-model (`trials/...`, immutable execution ids, persisted artifacts) is designed
-so replay grading can be added without overwriting original records.
+Implemented: separate verifier sandboxes (prebuilt verifier image /
+`tests/Dockerfile` build / copy of the task image), `[[verifier.collect]]`
+hooks, artifact handoff into the verifier sandbox, `no-network` verifier
+containers, and the `schema_version` 1.3 network-policy fields.
+
+Not implemented yet: `no-network` **agent** phases (needs the egress-control
+network-modes backend), `allowlist` network policy, multi-step tasks, compose
+environments, non-root agent users, replay/regrade grading, Harbor-aware
+critic/retry policies (verifier-driven retries, best-of-k, pass@k), and the
+DeepSWE dataset profile (`-1` crash sentinel, git-finalize before collect,
+pinned-Pier parity gate). The record model (`trials/...`, immutable execution
+ids, persisted artifacts) is designed so replay grading can be added without
+overwriting original records.
 
 ## Validation status (development checkout)
 
 The following checks were run for this implementation:
 
-* **Unit tests** — `uv run pytest benchmarks/harbor/tests -q`: loader/validation,
-  reward adapter, verifier execution (fake workspace), artifact collection,
-  lifecycle/manifest/resume, trial layout, workspace flag helpers, and
-  `harbor-eval` aggregation. Docker integration tests are skipped by default.
+* **Unit tests** — `uv run pytest benchmarks/harbor/tests -q`: loader/validation
+  (including separate-verifier/collect/network-policy acceptance), reward
+  adapter, shared-verifier execution (fake workspace), separate-verifier
+  orchestration (fake sandbox: image selection, binds, tests upload vs baked,
+  artifact handoff, timeout/error classification), collect hooks, artifact
+  collection, lifecycle/manifest/resume, trial layout, workspace/registry
+  helpers, and `harbor-eval` aggregation. Docker integration tests are skipped
+  by default.
 * **Docker integration** — `HARBOR_DOCKER_TEST=1 ... pytest
   benchmarks/harbor/tests/test_integration_docker.py`: a Dockerfile-built
   fixture (healthcheck → agent-server command → real `tests/test.sh`, reward

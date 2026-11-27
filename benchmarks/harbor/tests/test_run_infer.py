@@ -355,3 +355,41 @@ def test_build_parser_accepts_harbor_options() -> None:
     assert args.primary_reward_key == "f2p"
     assert args.agent_timeout == 12.0
     assert args.verifier_timeout == 34.0
+
+
+# ---------------------------------------------------------------------------
+# Capability preflight
+# ---------------------------------------------------------------------------
+
+
+def test_capabilities_allow_separate_verifier(tmp_path: Path) -> None:
+    dataset = tmp_path / "dataset"
+    write_task(
+        dataset,
+        "separate",
+        task_toml=(
+            'schema_version = "1.3"\n\n'
+            '[verifier]\nenvironment_mode = "separate"\n\n'
+            '[environment]\ndocker_image = "img"\n'
+        ),
+    )
+    evaluator = _evaluation(tmp_path / "run", dataset)
+    evaluator.prepare_instances()
+    evaluator._validate_task_capabilities()
+
+
+def test_capabilities_reject_no_network_agent(tmp_path: Path) -> None:
+    dataset = tmp_path / "dataset"
+    write_task(
+        dataset,
+        "offline",
+        task_toml=(
+            'schema_version = "1.3"\n\n'
+            '[agent]\nnetwork_mode = "no-network"\n\n'
+            '[environment]\ndocker_image = "img"\n'
+        ),
+    )
+    evaluator = _evaluation(tmp_path / "run", dataset)
+    evaluator.prepare_instances()
+    with pytest.raises(HarborTaskError, match="network-modes"):
+        evaluator._validate_task_capabilities()

@@ -208,18 +208,43 @@ class HarborEnvironmentConfig(BaseModel):
         return data
 
 
+class VerifierCollectConfig(BaseModel):
+    """One ``[[verifier.collect]]`` hook (Pier / post-v0.9.0 Harbor dialect)."""
+
+    command: str
+    service: str | None = Field(
+        default=None,
+        description="Compose service to run in; only the main service is supported.",
+    )
+    timeout_sec: float = 60.0
+    user: str | int | None = None
+
+
 class VerifierConfig(BaseModel):
-    """Mirror of Harbor v0.9.0's ``[verifier]`` section."""
+    """Mirror of Harbor v0.9.0's ``[verifier]`` section plus Phase-2 extensions."""
 
     timeout_sec: float = 600.0
     env: dict[str, str] = Field(default_factory=dict)
     user: str | int | None = None
     environment_mode: str | None = None
     environment: HarborEnvironmentConfig | None = None
-    # Post-v0.9.0 extensions (Pier/deep-swe dialect): parsed to reject explicitly.
+    # Post-v0.9.0 (Pier / Harbor 1.3+) extensions: honor where supported.
     network_mode: str | None = None
     allowed_hosts: list[str] | None = None
-    collect: list[Any] | None = None
+    collect: list[VerifierCollectConfig] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _validate_mode_environment(self) -> "VerifierConfig":
+        if (
+            self.environment_mode is not None
+            and self.environment_mode.strip().lower() == VERIFIER_MODE_SHARED
+            and self.environment is not None
+        ):
+            raise ValueError(
+                "[verifier].environment_mode='shared' is incompatible with "
+                "[verifier.environment]; set 'separate' or drop the environment."
+            )
+        return self
 
 
 class ArtifactConfig(BaseModel):
@@ -274,14 +299,79 @@ class HarborTaskConfig(BaseModel):
 # ---------------------------------------------------------------------------
 
 
-def _reject_network_mode(mode: str | None, where: str, task_id: str) -> None:
-    if mode is None or mode.lower() in ("public", "allow-internet"):
+SUPPORTED_NETWORK_MODES = ("public", "no-network")
+VERIFIER_MODE_SHARED = "shared"
+VERIFIER_MODE_SEPARATE = "separate"
+
+
+def normalize_network_mode(mode: str | None) -> str | None:
+    """Normalize Harbor's network-mode spellings to ``public``/``no-network``."""
+    if mode is None:
+        return None
+    normalized = mode.strip().lower().replace("_", "-")
+    if normalized in ("public", "allow-internet", "allowinternet"):
+        return "public"
+    if normalized in ("no-network", "none", "offline"):
+        return "no-network"
+    if normalized == "allowlist":
+        return "allowlist"
+    return normalized
+
+
+def _validate_network_mode(mode: str | None, where: str, task_id: str) -> None:
+    normalized = normalize_network_mode(mode)
+    if normalized is None or normalized in SUPPORTED_NETWORK_MODES:
         return
+    if normalized == "allowlist":
+        raise UnsupportedTaskError(
+            f"Task {task_id!r} declares {where}.network_mode='allowlist'; "
+            "network allowlists are not supported."
+        )
     raise UnsupportedTaskError(
-        f"Task {task_id!r} declares {where}.network_mode={mode!r}. This adapter "
-        "only supports the default public network, because the injected agent "
-        "server must stay reachable over a published port."
+        f"Task {task_id!r} declares {where}.network_mode={mode!r}; supported "
+        f"modes are {', '.join(SUPPORTED_NETWORK_MODES)}."
     )
+
+
+def resolve_phase_network_modes(config: HarborTaskConfig) -> tuple[str, str]:
+    """Resolve effective ``(agent, verifier)`` network modes for a task.
+
+    ``[environment].network_mode`` is the baseline; ``[agent].network_mode`` and
+    ``[verifier].network_mode`` (then ``[verifier.environment].network_mode``)
+    override it.  Legacy ``allow_internet = false`` maps to a ``no-network``
+    baseline, matching Harbor's 1.3 migration.
+    """
+    environment = config.environment
+    baseline = normalize_network_mode(environment.network_mode)
+    if baseline is None:
+        baseline = "public" if environment.allow_internet else "no-network"
+    agent = normalize_network_mode(config.agent.network_mode) or baseline
+    verifier_config = config.verifier
+    verifier_environment = verifier_config.environment
+    verifier = (
+        normalize_network_mode(verifier_config.network_mode)
+        or normalize_network_mode(
+            verifier_environment.network_mode
+            if verifier_environment is not None
+            else None
+        )
+        or baseline
+    )
+    return agent, verifier
+
+
+def resolve_verifier_mode(config: HarborTaskConfig) -> str:
+    """Return ``separate`` when a dedicated verifier sandbox is configured."""
+    verifier = config.verifier
+    if verifier.environment_mode is not None:
+        normalized = verifier.environment_mode.strip().lower()
+        if normalized == VERIFIER_MODE_SEPARATE:
+            return VERIFIER_MODE_SEPARATE
+        if normalized == VERIFIER_MODE_SHARED:
+            return VERIFIER_MODE_SHARED
+    if verifier.environment is not None:
+        return VERIFIER_MODE_SEPARATE
+    return VERIFIER_MODE_SHARED
 
 
 def validate_supported(config: HarborTaskConfig, task_hint: str) -> None:
@@ -304,16 +394,11 @@ def validate_supported(config: HarborTaskConfig, task_hint: str) -> None:
             f"Task {task_hint!r} targets environment.os={environment.os!r}; only "
             "linux containers are supported."
         )
-    _reject_network_mode(environment.network_mode, "[environment]", task_hint)
+    _validate_network_mode(environment.network_mode, "[environment]", task_hint)
     if environment.allowed_hosts:
         raise UnsupportedTaskError(
             f"Task {task_hint!r} declares [environment].allowed_hosts; network "
             "allowlists are not supported."
-        )
-    if not environment.allow_internet:
-        raise UnsupportedTaskError(
-            f"Task {task_hint!r} sets [environment].allow_internet=false; "
-            "no-network execution is not supported."
         )
     if environment.gpus or environment.gpu_types or environment.tpu is not None:
         raise UnsupportedTaskError(
@@ -342,7 +427,7 @@ def validate_supported(config: HarborTaskConfig, task_hint: str) -> None:
         )
 
     agent = config.agent
-    _reject_network_mode(agent.network_mode, "[agent]", task_hint)
+    _validate_network_mode(agent.network_mode, "[agent]", task_hint)
     if agent.allowed_hosts:
         raise UnsupportedTaskError(
             f"Task {task_hint!r} declares [agent].allowed_hosts; network "
@@ -356,28 +441,58 @@ def validate_supported(config: HarborTaskConfig, task_hint: str) -> None:
         )
 
     verifier = config.verifier
-    _reject_network_mode(verifier.network_mode, "[verifier]", task_hint)
+    if (
+        verifier.environment_mode is not None
+        and verifier.environment_mode.strip().lower()
+        not in (
+            VERIFIER_MODE_SHARED,
+            VERIFIER_MODE_SEPARATE,
+        )
+    ):
+        raise UnsupportedTaskError(
+            f"Task {task_hint!r} uses [verifier].environment_mode="
+            f"{verifier.environment_mode!r}; supported modes are "
+            f"{VERIFIER_MODE_SHARED!r} and {VERIFIER_MODE_SEPARATE!r}."
+        )
+    _validate_network_mode(verifier.network_mode, "[verifier]", task_hint)
     if verifier.allowed_hosts:
         raise UnsupportedTaskError(
             f"Task {task_hint!r} declares [verifier].allowed_hosts; network "
             "allowlists are not supported."
         )
-    if verifier.collect:
-        raise UnsupportedTaskError(
-            f"Task {task_hint!r} declares [[verifier.collect]]; collection hooks "
-            "are a post-v0.9.0 dialect and are not supported."
-        )
-    if verifier.environment_mode not in (None, "shared"):
-        raise UnsupportedTaskError(
-            f"Task {task_hint!r} uses [verifier].environment_mode="
-            f"{verifier.environment_mode!r}; only shared verification is "
-            "supported in Phase 1."
-        )
     if verifier.environment is not None:
-        raise UnsupportedTaskError(
-            f"Task {task_hint!r} declares [verifier.environment]; a separate "
-            "verifier sandbox is not supported in Phase 1."
+        verifier_environment = verifier.environment
+        _validate_network_mode(
+            verifier_environment.network_mode,
+            "[verifier.environment]",
+            task_hint,
         )
+        if verifier_environment.os != "linux":
+            raise UnsupportedTaskError(
+                f"Task {task_hint!r} targets [verifier.environment].os="
+                f"{verifier_environment.os!r}; only linux containers are "
+                "supported."
+            )
+        if (
+            verifier_environment.gpus
+            or verifier_environment.gpu_types
+            or verifier_environment.tpu is not None
+        ):
+            raise UnsupportedTaskError(
+                f"Task {task_hint!r} requests GPU/TPU resources for its verifier "
+                "sandbox; only CPU tasks are supported."
+            )
+        if verifier_environment.mcp_servers:
+            raise UnsupportedTaskError(
+                f"Task {task_hint!r} declares [verifier.environment].mcp_servers; "
+                "MCP setup is not supported."
+            )
+    for hook in verifier.collect:
+        if hook.service not in (None, "main"):
+            raise UnsupportedTaskError(
+                f"Task {task_hint!r} declares a [[verifier.collect]] hook for "
+                f"service {hook.service!r}; only the main service is supported."
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -407,6 +522,22 @@ def _discover_test_script(tests_dir: Path) -> str:
         f"Task at {tests_dir.parent} has no executable verifier script "
         f"({_TESTS_DIR}/{_LINUX_TEST_SCRIPT})."
     )
+
+
+def verifier_tests_baked(config: HarborTaskConfig, task_dir: Path) -> bool:
+    """True when the verifier image provides ``/tests`` instead of an upload.
+
+    A separate verifier image is either prebuilt
+    (``[verifier.environment].docker_image``) or built from
+    ``tests/Dockerfile``; in both cases ``tests/`` is baked into the image and
+    Harbor does not upload it at verification time.
+    """
+    if resolve_verifier_mode(config) != VERIFIER_MODE_SEPARATE:
+        return False
+    verifier_environment = config.verifier.environment
+    if verifier_environment is not None and verifier_environment.docker_image:
+        return True
+    return (task_dir / _TESTS_DIR / "Dockerfile").is_file()
 
 
 def should_upload_environment_dir(
@@ -531,6 +662,7 @@ class HarborTask:
     instruction: str
     fingerprint: str
     test_script: str
+    tests_baked: bool = False
 
     @property
     def docker_image(self) -> str | None:
@@ -554,6 +686,8 @@ class HarborTask:
             "fingerprint": self.fingerprint,
             "instruction": self.instruction,
             "test_script": self.test_script,
+            "tests_baked": self.tests_baked,
+            "verifier_mode": resolve_verifier_mode(self.config),
             "schema_version": self.config.schema_version,
             "config": self.config.model_dump(mode="json", exclude_none=True),
         }
@@ -631,11 +765,20 @@ def load_task_dir(task_dir: Path, dataset_root: Path, *, is_single: bool) -> Har
     instruction = instruction_path.read_text(encoding="utf-8")
 
     tests_dir = task_dir / _TESTS_DIR
+    baked_tests = verifier_tests_baked(config, task_dir)
     if not tests_dir.is_dir():
-        raise TaskLoadError(
-            f"Task {task_hint!r} is missing the {_TESTS_DIR}/ directory."
-        )
-    test_script = _discover_test_script(tests_dir)
+        if not baked_tests:
+            raise TaskLoadError(
+                f"Task {task_hint!r} is missing the {_TESTS_DIR}/ directory."
+            )
+        test_script = _LINUX_TEST_SCRIPT
+    else:
+        try:
+            test_script = _discover_test_script(tests_dir)
+        except TaskLoadError:
+            if not baked_tests:
+                raise
+            test_script = _LINUX_TEST_SCRIPT
 
     fingerprint = compute_task_fingerprint(task_dir, config, instruction)
     return HarborTask(
@@ -647,6 +790,7 @@ def load_task_dir(task_dir: Path, dataset_root: Path, *, is_single: bool) -> Har
         instruction=instruction,
         fingerprint=fingerprint,
         test_script=test_script,
+        tests_baked=baked_tests,
     )
 
 
@@ -902,8 +1046,16 @@ __all__ = [
     "load_tasks",
     "manifest_path_for",
     "read_selection_file",
+    "SUPPORTED_NETWORK_MODES",
+    "VERIFIER_MODE_SEPARATE",
+    "VERIFIER_MODE_SHARED",
+    "VerifierCollectConfig",
+    "normalize_network_mode",
     "resolve_env_templates",
+    "resolve_phase_network_modes",
+    "resolve_verifier_mode",
     "should_upload_environment_dir",
+    "verifier_tests_baked",
     "validate_supported",
     "write_task_manifest",
 ]

@@ -459,3 +459,112 @@ def test_collect_artifacts_excludes(task_factory: TaskFactory, tmp_path: Path) -
     collected = trial_dir / "artifacts" / "out"
     assert (collected / "keep.txt").exists()
     assert not (collected / "skip.txt").exists()
+
+
+# ---------------------------------------------------------------------------
+# [[verifier.collect]] hooks
+# ---------------------------------------------------------------------------
+
+
+COLLECT_TASK_TOML = """\
+schema_version = "1.3"
+
+[verifier]
+timeout_sec = 120.0
+[[verifier.collect]]
+command = "git diff --binary BASE HEAD > /logs/artifacts/model.patch"
+timeout_sec = 300.0
+[[verifier.collect]]
+command = "echo second"
+
+[environment]
+docker_image = "img"
+"""
+
+
+def test_run_collect_hooks_none(task_factory: TaskFactory, tmp_path: Path) -> None:
+    from benchmarks.harbor.judge import run_collect_hooks
+
+    task = _load_task(task_factory)
+    workspace = FakeWorkspace()
+    result = run_collect_hooks(
+        workspace, task, trial_dir=tmp_path / "trial", run_dir=tmp_path
+    )
+    assert result["status"] == "none"
+    assert result["hooks"] == []
+
+
+def test_run_collect_hooks_runs_in_order(
+    task_factory: TaskFactory, tmp_path: Path
+) -> None:
+    from benchmarks.harbor.judge import run_collect_hooks
+
+    task = _load_task(task_factory, task_toml=COLLECT_TASK_TOML)
+    workspace = FakeWorkspace()
+    trial_dir = tmp_path / "trial"
+    result = run_collect_hooks(workspace, task, trial_dir=trial_dir, run_dir=tmp_path)
+
+    assert result["status"] == "ok"
+    assert [entry["status"] for entry in result["hooks"]] == ["ok", "ok"]
+    assert [entry["command"] for entry in result["hooks"]] == [
+        "git diff --binary BASE HEAD > /logs/artifacts/model.patch",
+        "echo second",
+    ]
+    assert [call["command"] for call in workspace.exec_calls] == [
+        "git diff --binary BASE HEAD > /logs/artifacts/model.patch",
+        "echo second",
+    ]
+    first_timeout = workspace.exec_calls[0]["timeout"]
+    assert first_timeout == 300.0
+    assert (trial_dir / "verifier" / "collect-0.log").exists()
+    assert (trial_dir / "verifier" / "collect-1.log").exists()
+    assert result["hooks"][0]["log"].endswith("collect-0.log")
+
+
+def test_run_collect_hook_failure_is_reported(
+    task_factory: TaskFactory, tmp_path: Path
+) -> None:
+    from benchmarks.harbor.judge import apply_pre_verifier_failure, run_collect_hooks
+
+    task = _load_task(task_factory, task_toml=COLLECT_TASK_TOML)
+
+    def exec_factory(command: str) -> ExecOutcome | None:
+        if command.startswith("git diff"):
+            return ExecOutcome(
+                command=command,
+                exit_code=5,
+                stdout="",
+                stderr="fatal: not a git repository",
+                duration_sec=0.1,
+            )
+        return None
+
+    workspace = FakeWorkspace(exec_factory=exec_factory)
+    result = run_collect_hooks(
+        workspace, task, trial_dir=tmp_path / "trial", run_dir=tmp_path
+    )
+
+    assert result["status"] == "failed"
+    assert result["hooks"][0]["status"] == "failed"
+    assert "not a git repository" in (result["error"] or "")
+
+    scored = {"status": "scored", "reward": 0.0, "rewards": {"reward": 0.0}}
+    apply_pre_verifier_failure(scored, result)
+    assert scored["status"] == STATUS_VERIFIER_ERROR
+    assert "not a git repository" in (scored["error"] or "")
+    # Raw diagnostic score is preserved.
+    assert scored["reward"] == 0.0
+
+
+def test_apply_pre_verifier_failure_keeps_existing_error(
+    task_factory: TaskFactory, tmp_path: Path
+) -> None:
+    from benchmarks.harbor.judge import apply_pre_verifier_failure
+
+    outcome = {"status": STATUS_VERIFIER_TIMEOUT, "error": "verifier timed out"}
+    apply_pre_verifier_failure(
+        outcome, {"status": "failed", "error": "collect hook 0 failed: boom"}
+    )
+    assert "verifier timed out" in outcome["error"]
+    assert "boom" in outcome["error"]
+    assert outcome["status"] == STATUS_VERIFIER_TIMEOUT

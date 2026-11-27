@@ -21,6 +21,8 @@ from benchmarks.harbor.task import (
     load_task_dir,
     load_tasks,
     resolve_env_templates,
+    resolve_phase_network_modes,
+    resolve_verifier_mode,
 )
 from benchmarks.harbor.tests.conftest import write_task
 
@@ -109,16 +111,6 @@ UNSUPPORTED_TASKS = {
         '[[steps]]\nname = "one"\n',
         "multi-step",
     ),
-    "separate-verifier": (
-        'schema_version = "1.2"\n[environment]\ndocker_image = "img"\n'
-        '[verifier]\nenvironment_mode = "separate"\n',
-        "shared verification",
-    ),
-    "separate-verifier-env": (
-        'schema_version = "1.2"\n[environment]\ndocker_image = "img"\n'
-        "[verifier.environment]\ncpus = 1\n",
-        "separate verifier sandbox",
-    ),
     "gpu": (
         'schema_version = "1.2"\n[environment]\ndocker_image = "img"\ngpus = 1\n',
         "GPU/TPU",
@@ -138,34 +130,24 @@ UNSUPPORTED_TASKS = {
         'skills_dir = "/skills"\n',
         "skills",
     ),
-    "no-network": (
-        'schema_version = "1.3"\n[environment]\ndocker_image = "img"\n'
-        'network_mode = "no-network"\n',
-        "public network",
-    ),
-    "agent-network": (
-        'schema_version = "1.3"\n[environment]\ndocker_image = "img"\n'
-        '[agent]\nnetwork_mode = "no-network"\n',
-        "public network",
-    ),
-    "no-internet": (
-        'schema_version = "1.2"\n[environment]\ndocker_image = "img"\n'
-        "allow_internet = false\n",
-        "no-network execution",
-    ),
     "agent-user": (
         'schema_version = "1.2"\n[environment]\ndocker_image = "img"\n'
         '[agent]\nuser = "agent"\n',
         "container default user",
     ),
-    "collect-hook": (
-        'schema_version = "1.3"\n[environment]\ndocker_image = "img"\n'
-        '[[verifier.collect]]\ncommand = "true"\n',
-        "collection hooks",
-    ),
     "unknown-schema": (
         'schema_version = "9.9"\n[environment]\ndocker_image = "img"\n',
         "schema_version",
+    ),
+    "allowlist": (
+        'schema_version = "1.3"\n[environment]\ndocker_image = "img"\n'
+        'network_mode = "allowlist"\nallowed_hosts = ["pypi.org"]\n',
+        "allowlists",
+    ),
+    "collect-sidecar": (
+        'schema_version = "1.3"\n[environment]\ndocker_image = "img"\n'
+        '[[verifier.collect]]\ncommand = "true"\nservice = "sidecar"\n',
+        "only the main service",
     ),
     "relative-workdir": (
         'schema_version = "1.2"\n[environment]\ndocker_image = "img"\n'
@@ -447,3 +429,139 @@ def test_example_fixture_loads() -> None:
     assert task.config.environment.docker_image == "debian:bookworm-slim"
     assert task.test_script == "test.sh"
     assert "hello harbor" in task.instruction
+
+
+def test_separate_verifier_and_collect_task_loads(tasks_dir: Path) -> None:
+    task_toml = (
+        'schema_version = "1.3"\n'
+        'artifacts = ["/logs/artifacts/model.patch"]\n\n'
+        "[verifier]\n"
+        'network_mode = "no-network"\n'
+        'environment_mode = "separate"\n'
+        "timeout_sec = 1800.0\n\n"
+        "[verifier.environment]\n"
+        "cpus = 2\n"
+        "memory_mb = 8192\n\n"
+        "[[verifier.collect]]\n"
+        'command = "git diff --binary BASE HEAD > /logs/artifacts/model.patch"\n'
+        "timeout_sec = 300.0\n\n"
+        "[agent]\n"
+        'network_mode = "no-network"\n'
+        "timeout_sec = 10800.0\n\n"
+        "[environment]\n"
+        'docker_image = "public.ecr.aws/x/swe-bench:tag"\n'
+    )
+    write_task(tasks_dir, "deepswe-like", task_toml=task_toml)
+
+    task = load_tasks(tasks_dir).tasks[0]
+    config = task.config
+
+    assert resolve_verifier_mode(config) == "separate"
+    assert resolve_phase_network_modes(config) == ("no-network", "no-network")
+    assert len(config.verifier.collect) == 1
+    assert "git diff --binary" in config.verifier.collect[0].command
+    assert config.verifier.collect[0].timeout_sec == 300.0
+    assert config.verifier.environment is not None
+    assert config.verifier.environment.cpus == 2
+    assert task.tests_baked is False
+    assert task.test_script == "test.sh"
+    assert task.config.normalized_artifacts[0].source == "/logs/artifacts/model.patch"
+
+
+def test_separate_verifier_baked_tests_dir(tasks_dir: Path) -> None:
+    task_toml = (
+        'schema_version = "1.2"\n\n'
+        "[verifier]\n"
+        'environment_mode = "separate"\n\n'
+        "[environment]\n"
+        'docker_image = "public.ecr.aws/x/swe-bench:tag"\n'
+    )
+    # Tests only exist in the baked verifier image (no tests/test.sh on disk).
+    write_task(
+        tasks_dir,
+        "baked",
+        task_toml=task_toml,
+        tests={"Dockerfile": "FROM public.ecr.aws/x/swe-bench:tag\n"},
+    )
+
+    task = load_tasks(tasks_dir).tasks[0]
+    assert task.tests_baked is True
+    assert task.test_script == "test.sh"
+    assert resolve_verifier_mode(task.config) == "separate"
+
+
+def test_separate_verifier_prebuilt_image_baked_tests(tasks_dir: Path) -> None:
+    task_toml = (
+        'schema_version = "1.2"\n\n'
+        "[verifier]\n"
+        'environment_mode = "separate"\n'
+        "[verifier.environment]\n"
+        'docker_image = "mirror/verifier:tag"\n\n'
+        "[environment]\n"
+        'docker_image = "public.ecr.aws/x/swe-bench:tag"\n'
+    )
+    task_dir = write_task(tasks_dir, "baked", task_toml=task_toml)
+    (task_dir / "tests" / "test.sh").unlink()
+
+    task = load_tasks(tasks_dir).tasks[0]
+    assert task.tests_baked is True
+    assert resolve_verifier_mode(task.config) == "separate"
+
+
+def test_shared_verifier_is_default(tasks_dir: Path) -> None:
+    task = load_tasks(write_task(tasks_dir, "shared")).tasks[0]
+    assert resolve_verifier_mode(task.config) == "shared"
+    assert resolve_phase_network_modes(task.config) == ("public", "public")
+    assert task.tests_baked is False
+
+
+def test_network_mode_precedence(tasks_dir: Path) -> None:
+    task_toml = (
+        'schema_version = "1.3"\n\n'
+        "[agent]\n"
+        'network_mode = "no-network"\n\n'
+        "[environment]\n"
+        'docker_image = "img"\n'
+    )
+    task = load_tasks(write_task(tasks_dir, "net", task_toml=task_toml)).tasks[0]
+    # Agent override, verifier inherits the environment baseline.
+    assert resolve_phase_network_modes(task.config) == ("no-network", "public")
+
+
+def test_legacy_allow_internet_false_maps_to_no_network(tasks_dir: Path) -> None:
+    task_toml = (
+        'schema_version = "1.1"\n\n'
+        "[environment]\n"
+        'docker_image = "img"\n'
+        "allow_internet = false\n"
+    )
+    task = load_tasks(write_task(tasks_dir, "legacy-net", task_toml=task_toml)).tasks[0]
+    assert resolve_phase_network_modes(task.config) == ("no-network", "no-network")
+
+
+def test_unknown_verifier_mode_rejected(tasks_dir: Path) -> None:
+    task_toml = (
+        'schema_version = "1.2"\n\n'
+        "[verifier]\n"
+        'environment_mode = "sidecar"\n\n'
+        "[environment]\n"
+        'docker_image = "img"\n'
+    )
+    write_task(tasks_dir, "bad-mode", task_toml=task_toml)
+    with pytest.raises(UnsupportedTaskError, match="supported modes"):
+        load_tasks(tasks_dir)
+
+
+def test_shared_verifier_with_environment_rejected(tasks_dir: Path) -> None:
+    task_toml = (
+        'schema_version = "1.2"\n\n'
+        "[verifier]\n"
+        'environment_mode = "shared"\n'
+        "[verifier.environment]\n"
+        "cpus = 1\n\n"
+        "[environment]\n"
+        'docker_image = "img"\n'
+    )
+    write_task(tasks_dir, "bad-combo", task_toml=task_toml)
+    with pytest.raises(TaskLoadError, match="incompatible"):
+        load_tasks(tasks_dir)

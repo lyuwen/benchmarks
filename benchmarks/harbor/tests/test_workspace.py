@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import pytest
 
+from benchmarks.harbor.verifier_sandbox import rewrite_dockerfile_from
 from benchmarks.harbor.workspace import (
     ExecOutcome,
     build_agent_server_env,
     docker_run_flags,
     has_registry_host,
     resolve_effective_workdir,
-    resolve_image_reference,
+    rewrite_image_reference,
 )
 
 
@@ -28,30 +29,81 @@ def test_has_registry_host(reference: str, expected: bool) -> None:
     assert has_registry_host(reference) is expected
 
 
-def test_resolve_image_reference_prepends_prefix() -> None:
-    assert resolve_image_reference("aweaiteam/calibforge:Tag", None) == (
-        "aweaiteam/calibforge:tag"
+def test_rewrite_image_reference_without_prefix() -> None:
+    # No prefix: reference kept, repository lowercased, tag case preserved.
+    assert rewrite_image_reference("aweaiteam/calibforge:Tag", None) == (
+        "aweaiteam/calibforge:Tag"
     )
-    assert resolve_image_reference(
-        "aweaiteam/calibforge:tag", "mirror.example.org"
-    ) == ("mirror.example.org/aweaiteam/calibforge:tag")
-    assert resolve_image_reference(
-        "aweaiteam/calibforge:tag", "mirror.example.org/"
-    ) == ("mirror.example.org/aweaiteam/calibforge:tag")
+    qualified = "Docker.IO/library/Python:3.12"
+    assert rewrite_image_reference(qualified, None) == "docker.io/library/python:3.12"
 
 
-def test_resolve_image_reference_keeps_qualified_names() -> None:
-    qualified = "docker.io/xiaomimimo/mimo@sha256:abc"
-    assert resolve_image_reference(qualified, "mirror.example.org") == qualified
-    # No prefix: unchanged apart from lowercasing.
-    assert resolve_image_reference("Registry.Example/Repo:Tag", None) == (
-        "registry.example/repo:tag"
+def test_rewrite_image_reference_swaps_registry_host() -> None:
+    # A bare reference gets the prefix host prepended.
+    assert (
+        rewrite_image_reference("aweaiteam/calibforge:tag", "mirror.example.org")
+        == "mirror.example.org/aweaiteam/calibforge:tag"
+    )
+    # A qualified reference keeps its namespace path but swaps the registry.
+    assert (
+        rewrite_image_reference(
+            "public.ecr.aws/d3j8x8q7/swe-bench-202605:tag", "mirror.example.org"
+        )
+        == "mirror.example.org/d3j8x8q7/swe-bench-202605:tag"
+    )
+    # Digest-pinned references are rewritten the same way.
+    assert (
+        rewrite_image_reference(
+            "docker.io/xiaomimimo/mimo@sha256:abc", "mirror.example.org"
+        )
+        == "mirror.example.org/xiaomimimo/mimo@sha256:abc"
     )
 
 
-def test_resolve_image_reference_rejects_empty() -> None:
+def test_rewrite_image_reference_swaps_registry_and_namespace() -> None:
+    assert (
+        rewrite_image_reference(
+            "public.ecr.aws/d3j8x8q7/swe-bench-202605:tag",
+            "mirror.example.org/team",
+        )
+        == "mirror.example.org/team/swe-bench-202605:tag"
+    )
+    assert (
+        rewrite_image_reference("aweaiteam/calibforge:tag", "mirror.example.org/team/")
+        == "mirror.example.org/team/calibforge:tag"
+    )
+
+
+def test_rewrite_image_reference_single_component() -> None:
+    assert rewrite_image_reference("busybox", "mirror.example.org") == (
+        "mirror.example.org/busybox"
+    )
+
+
+def test_rewrite_image_reference_rejects_invalid() -> None:
     with pytest.raises(ValueError):
-        resolve_image_reference("   ", None)
+        rewrite_image_reference("   ", None)
+    with pytest.raises(ValueError):
+        rewrite_image_reference("/", None)
+
+
+def test_rewrite_dockerfile_from() -> None:
+    original_image = "public.ecr.aws/d3j8x8q7/swe-bench-202605:kh77-v1.1"
+    resolved = "021harbor.zero2x.org/d3j8x8q7/swe-bench-202605:kh77-v1.1"
+    text = (
+        "# verifier image\n"
+        "FROM public.ecr.aws/d3j8x8q7/swe-bench-202605:kh77-v1.1\n"
+        "COPY test.sh /tests/test.sh\n"
+    )
+    rewritten = rewrite_dockerfile_from(text, original_image, resolved)
+    assert resolved in rewritten
+    assert "public.ecr.aws" not in rewritten
+    assert "COPY test.sh /tests/test.sh" in rewritten
+
+
+def test_rewrite_dockerfile_from_left_untouched_when_not_matching() -> None:
+    text = "FROM ${BASE_IMAGE}\nCOPY test.sh /tests/test.sh\n"
+    assert rewrite_dockerfile_from(text, "other/image:tag", "mirror/x") == text
 
 
 def test_resolve_effective_workdir_precedence() -> None:

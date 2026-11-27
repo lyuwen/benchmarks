@@ -31,10 +31,17 @@ from typing import Any
 from omegaconf import OmegaConf
 from pydantic import Field, PrivateAttr
 
-from benchmarks.harbor.judge import collect_artifacts, run_shared_verifier
+from benchmarks.harbor.judge import (
+    apply_pre_verifier_failure,
+    collect_artifacts,
+    run_collect_hooks,
+    run_separate_verifier,
+    run_shared_verifier,
+)
 from benchmarks.harbor.task import (
     HARBOR_REFERENCE_COMMIT,
     HARBOR_REFERENCE_VERSION,
+    VERIFIER_MODE_SEPARATE,
     HarborTask,
     HarborTaskConfig,
     HarborTaskError,
@@ -43,10 +50,13 @@ from benchmarks.harbor.task import (
     compute_run_settings_hash,
     load_tasks,
     resolve_env_templates,
+    resolve_phase_network_modes,
+    resolve_verifier_mode,
     should_upload_environment_dir,
     validate_supported,
     write_task_manifest,
 )
+from benchmarks.harbor.verifier_sandbox import image_workdir
 from benchmarks.harbor.workspace import (
     HarborDockerWorkspace,
     ensure_local_image,
@@ -194,31 +204,6 @@ def _write_build_log(trial_dir: str | Path, text: str) -> None:
         logger.debug("Failed to write image build log", exc_info=True)
 
 
-def image_workdir(image_reference: str) -> str | None:
-    """Return the image's configured ``WORKDIR`` (may be empty)."""
-    try:
-        completed = subprocess.run(
-            [
-                "docker",
-                "image",
-                "inspect",
-                "--format",
-                "{{.Config.WorkingDir}}",
-                image_reference,
-            ],
-            capture_output=True,
-            text=True,
-            timeout=60,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    if completed.returncode != 0:
-        return None
-    value = completed.stdout.strip()
-    return value or None
-
-
 # ---------------------------------------------------------------------------
 # Evaluation
 # ---------------------------------------------------------------------------
@@ -261,8 +246,34 @@ class HarborEvaluation(Evaluation):
 
     def run(self, *, on_result: OnResult | None = None) -> list[EvalOutput]:
         self.prepare_instances()
+        self._validate_task_capabilities()
         self._write_run_metadata()
         return super().run(on_result=on_result)
+
+    def _validate_task_capabilities(self) -> None:
+        """Reject tasks whose execution features this build cannot honor yet.
+
+        Separate verifiers (including ``no-network`` verifier sandboxes) and
+        collect hooks are supported.  A ``no-network`` **agent** phase still
+        requires the egress-control backend from the network-modes work, so it
+        is rejected before any worker starts instead of silently relaxing the
+        task's requirement.
+        """
+        assert self._task_set is not None
+        unsupported = []
+        for task in self._task_set.tasks:
+            agent_network, _verifier_network = resolve_phase_network_modes(task.config)
+            if agent_network != "public":
+                unsupported.append((task.id, agent_network))
+        if unsupported:
+            task_id, mode = unsupported[0]
+            raise HarborTaskError(
+                f"{len(unsupported)} task(s) require agent network_mode={mode!r} "
+                f"(first: {task_id!r}). No-network agent execution needs the "
+                "egress-control backend from the network-modes work and is not "
+                "available in this build; separate verifier sandboxes and "
+                "collect hooks are supported."
+            )
 
     def prepare_instances(self) -> list[EvalInstance]:
         if self._task_set is None:
@@ -404,6 +415,8 @@ class HarborEvaluation(Evaluation):
             "network_mode": "public",
             "agent_timeout_sec": self._agent_timeout(task),
             "verifier_timeout_sec": self._verifier_timeout(task),
+            "verifier_mode": resolve_verifier_mode(task.config),
+            "tests_baked": task.tests_baked,
         }
         self._trial_settings[instance.id] = settings
 
@@ -530,21 +543,47 @@ class HarborEvaluation(Evaluation):
             conversation
         )
 
+        # Harbor order: collect hooks -> artifacts -> (stop agent) -> verifier.
+        collect_hooks = run_collect_hooks(
+            workspace,
+            task,
+            trial_dir=trial_dir,
+            run_dir=self.metadata.eval_output_dir,
+        )
         artifacts = collect_artifacts(
             workspace,
             task,
             trial_dir=trial_dir,
             run_dir=self.metadata.eval_output_dir,
         )
-        verifier = run_shared_verifier(
-            workspace,
-            task,
-            trial_dir=trial_dir,
-            run_dir=self.metadata.eval_output_dir,
-            primary_reward_key=self.primary_reward_key,
-            timeout_override=self.verifier_timeout_override,
-            enabled=self.verifier_enabled,
-        )
+        verifier_mode = resolve_verifier_mode(task.config)
+        if verifier_mode == VERIFIER_MODE_SEPARATE:
+            # The separate verifier must not reuse or depend on the agent
+            # container; archive the conversation and stop it first.
+            self._capture_conversation_archive(workspace, instance)
+            workspace.cleanup()
+            verifier = run_separate_verifier(
+                task,
+                trial_dir=trial_dir,
+                run_dir=self.metadata.eval_output_dir,
+                agent_image=str(settings.get("image") or ""),
+                docker_image_prefix=self.docker_image_prefix,
+                primary_reward_key=self.primary_reward_key,
+                timeout_override=self.verifier_timeout_override,
+                enabled=self.verifier_enabled,
+                artifacts=artifacts,
+            )
+        else:
+            verifier = run_shared_verifier(
+                workspace,
+                task,
+                trial_dir=trial_dir,
+                run_dir=self.metadata.eval_output_dir,
+                primary_reward_key=self.primary_reward_key,
+                timeout_override=self.verifier_timeout_override,
+                enabled=self.verifier_enabled,
+            )
+        apply_pre_verifier_failure(verifier, collect_hooks)
 
         test_result = {
             "verifier": verifier,
@@ -554,6 +593,7 @@ class HarborEvaluation(Evaluation):
                 "duration_sec": round(agent_duration, 3),
                 "timeout_sec": self._agent_timeout(task),
             },
+            "collect": collect_hooks,
             "artifacts": artifacts,
             "trial": {
                 "instance_id": instance.id,
@@ -565,6 +605,7 @@ class HarborEvaluation(Evaluation):
                 "image_digest": settings.get("image_digest"),
                 "image_built": settings.get("image_built"),
                 "workdir": settings.get("workdir"),
+                "verifier_mode": verifier_mode,
                 "effective_settings": settings,
             },
             "task": {
@@ -619,6 +660,13 @@ class HarborEvaluation(Evaluation):
         The base worker writes ``conversations/<id>.tar.gz`` which would
         overwrite earlier attempts; Harbor trial directories are per execution.
         """
+        if getattr(workspace, "container_id", None) is None:
+            logger.debug(
+                "Agent workspace for %s is already stopped; archive was captured "
+                "before verification",
+                instance.id,
+            )
+            return
         trial_dir = self._active_trial_dirs.get(instance.id)
         if not trial_dir:
             logger.debug("No trial directory for %s; skipping archive", instance.id)
@@ -681,6 +729,7 @@ def task_from_instance_data(data: dict[str, Any]) -> HarborTask:
         instruction=str(data.get("instruction", "")),
         fingerprint=str(data.get("fingerprint", "")),
         test_script=str(data.get("test_script", "test.sh")),
+        tests_baked=bool(data.get("tests_baked", False)),
     )
 
 

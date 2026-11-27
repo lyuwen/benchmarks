@@ -82,20 +82,92 @@ def has_registry_host(image_reference: str) -> bool:
     return "." in head or ":" in head or head == "localhost"
 
 
-def resolve_image_reference(image_reference: str, prefix: str | None) -> str:
-    """Prepend an optional registry prefix to a bare ``namespace/repo:tag``.
+def split_image_reference(reference: str) -> tuple[str | None, list[str], str]:
+    """Split an image reference into ``(registry, path_parts, suffix)``.
 
-    An already-qualified reference (e.g. ``myregistry.com/ns/repo:tag`` or a
-    digest-pinned reference) is returned unchanged apart from lowercasing, as
-    published image names are lowercase.  The prefix is never hard-coded: it is
-    supplied at runtime via ``--docker-image-prefix``.
+    ``suffix`` is the ``:tag`` / ``@digest`` portion (``""`` when absent).  The
+    registry is detected with Docker's rule: the first component is a registry
+    host when it contains ``.``/``:`` or equals ``localhost``.
+    """
+    if "@" in reference:
+        name, _, digest = reference.partition("@")
+        suffix = f"@{digest}"
+    else:
+        slash = reference.rfind("/")
+        colon = reference.rfind(":")
+        if colon > slash:
+            name, suffix = reference[:colon], reference[colon:]
+        else:
+            name, suffix = reference, ""
+    parts = [part for part in name.split("/") if part]
+    registry: str | None = None
+    if len(parts) >= 2 and (
+        "." in parts[0] or ":" in parts[0] or parts[0] == "localhost"
+    ):
+        registry = parts[0]
+        parts = parts[1:]
+    return registry, parts, suffix
+
+
+def _join_image_name(*parts: str) -> str:
+    name = "/".join(part for part in parts if part)
+    if not name:
+        raise ValueError("Empty docker image reference")
+    # Repository names must be lowercase; tags/digests are preserved verbatim.
+    return name.lower()
+
+
+def rewrite_image_reference(image_reference: str, prefix: str | None) -> str:
+    """Rewrite an image reference against a runtime registry/namespace prefix.
+
+    ``--docker-image-prefix`` selects where images are pulled from.  The rewrite
+    swaps the registry (and, when the prefix includes one, the namespace)
+    instead of blindly prepending, so already-qualified references such as
+    ``public.ecr.aws/d3j8x8q7/swe-bench-202605:tag`` can be served from a
+    mirror:
+
+    * no prefix: the reference is returned with a lowercased name;
+    * prefix = ``registry``: the registry host is swapped, the namespace path is
+      kept (``<registry>/d3j8x8q7/swe-bench-202605:tag``); for bare references
+      the host is prepended;
+    * prefix = ``registry/namespace``: registry + namespace are replaced and the
+      repository name (last path component) is kept
+      (``<registry>/<namespace>/swe-bench-202605:tag``).
+
+    Tags and digests are preserved exactly (tag case included).  The prefix is
+    never hard-coded; it is supplied at runtime via ``--docker-image-prefix``.
     """
     reference = image_reference.strip()
     if not reference:
         raise ValueError("Empty docker image reference")
-    if not prefix or has_registry_host(reference):
-        return reference.lower()
-    return f"{prefix.rstrip('/')}/{reference}".lower()
+    registry, path_parts, suffix = split_image_reference(reference)
+    if not path_parts:
+        raise ValueError(f"Invalid docker image reference: {reference!r}")
+
+    prefix = (prefix or "").strip().strip("/")
+    prefix_parts = [part for part in prefix.split("/") if part] if prefix else []
+
+    if not prefix_parts:
+        if registry is not None:
+            name = _join_image_name(registry, *path_parts)
+        else:
+            name = _join_image_name(*path_parts)
+        return f"{name}{suffix}"
+
+    prefix_host = prefix_parts[0]
+    prefix_namespace = prefix_parts[1:]
+    if prefix_namespace:
+        # The prefix names both the host and the namespace: keep only the repo.
+        name = _join_image_name(prefix_host, *prefix_namespace, path_parts[-1])
+    else:
+        # Host-only prefix: swap the registry host and keep the namespace path.
+        name = _join_image_name(prefix_host, *path_parts)
+    return f"{name}{suffix}"
+
+
+def resolve_image_reference(image_reference: str, prefix: str | None) -> str:
+    """Backwards-compatible alias for :func:`rewrite_image_reference`."""
+    return rewrite_image_reference(image_reference, prefix)
 
 
 def resolve_effective_workdir(
@@ -938,4 +1010,6 @@ __all__ = [
     "read_local_digest",
     "resolve_effective_workdir",
     "resolve_image_reference",
+    "rewrite_image_reference",
+    "split_image_reference",
 ]

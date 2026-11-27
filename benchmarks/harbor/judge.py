@@ -28,14 +28,29 @@ import shlex
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Protocol as TypingProtocol
+from typing import Any, Callable, Protocol as TypingProtocol
 
 from benchmarks.harbor.task import (
+    VERIFIER_MODE_SEPARATE,
     ArtifactConfig,
     HarborTask,
     resolve_env_templates,
+    resolve_phase_network_modes,
+    resolve_verifier_mode,
 )
-from benchmarks.harbor.workspace import ExecOutcome
+from benchmarks.harbor.verifier_sandbox import (
+    ARTIFACTS_DIR as VERIFIER_ARTIFACTS_DIR,
+    TESTS_DIR as VERIFIER_TESTS_DIR,
+    VERIFIER_DIR as VERIFIER_SANDBOX_DIR,
+    VerifierImage,
+    default_verifier_sandbox,
+    image_workdir,
+    resolve_verifier_image,
+)
+from benchmarks.harbor.workspace import (
+    ExecOutcome,
+    resolve_effective_workdir,
+)
 from openhands.sdk.logger import get_logger
 
 
@@ -91,6 +106,42 @@ class WorkspaceExecutor(TypingProtocol):
     def download_dir_with_exclusions(
         self, source_dir: str, target_dir: str | Path, exclude: list[str]
     ) -> None: ...
+
+    def is_dir(self, remote_path: str) -> bool: ...
+
+    def path_exists(self, remote_path: str) -> bool: ...
+
+
+class SandboxExecutor(TypingProtocol):
+    """Container surface used by the separate verifier sandbox.
+
+    Unlike :class:`WorkspaceExecutor` it has no agent-server working directory:
+    the verifier is driven purely through ``docker exec``/``docker cp`` and
+    bind-mounted log directories.
+    """
+
+    def start(self) -> None: ...
+
+    def cleanup(self) -> None: ...
+
+    def docker_exec(
+        self,
+        command: str,
+        *,
+        cwd: str | None = None,
+        env: dict[str, str] | None = None,
+        user: str | int | None = None,
+        timeout: float | None = None,
+        kill_pattern: str | None = None,
+    ) -> ExecOutcome: ...
+
+    def upload_dir(self, source_dir: str | Path, target_dir: str) -> None: ...
+
+    def upload_file(self, source_path: str | Path, target_path: str) -> None: ...
+
+    def download_dir(self, source_dir: str, target_dir: str | Path) -> None: ...
+
+    def download_file(self, source_path: str, target_path: str | Path) -> None: ...
 
     def is_dir(self, remote_path: str) -> bool: ...
 
@@ -220,6 +271,9 @@ class VerifierOutcome:
     stderr_file: str | None = None
     test_stdout_file: str | None = None
     timed_out: bool = False
+    mode: str = "shared"
+    image: str | None = None
+    image_digest: str | None = None
     started_at: float = field(default_factory=time.time)
     finished_at: float | None = None
     extra: dict[str, Any] = field(default_factory=dict)
@@ -238,6 +292,9 @@ class VerifierOutcome:
             "stderr_file": self.stderr_file,
             "test_stdout_file": self.test_stdout_file,
             "timed_out": self.timed_out,
+            "mode": self.mode,
+            "image": self.image,
+            "image_digest": self.image_digest,
             "started_at": self.started_at,
             "finished_at": self.finished_at,
         }
@@ -285,6 +342,7 @@ def run_shared_verifier(
     outcome = VerifierOutcome(
         status=STATUS_SCORED,
         log_dir=_relative_to_run_dir(verifier_dir, run_dir),
+        mode="shared",
     )
 
     if not enabled:
@@ -398,7 +456,9 @@ def _reset_verifier_dir_in_container(workspace: WorkspaceExecutor) -> None:
         )
 
 
-def _install_tests(workspace: WorkspaceExecutor, task: HarborTask) -> None:
+def _install_tests(
+    workspace: WorkspaceExecutor | SandboxExecutor, task: HarborTask
+) -> None:
     removed = workspace.docker_exec(f"rm -rf {TESTS_DIR}", user="root", timeout=120)
     if not removed.ok:
         raise RuntimeError(
@@ -447,6 +507,365 @@ def _write_verifier_meta(verifier_dir: Path, outcome: VerifierOutcome) -> None:
         )
     except OSError as exc:  # pragma: no cover - best effort diagnostics
         logger.warning("Failed to write verifier meta.json: %s", exc)
+
+
+# ---------------------------------------------------------------------------
+# Separate verifier sandbox (Phase 2)
+# ---------------------------------------------------------------------------
+
+
+def _clear_host_dir(directory: Path) -> None:
+    directory.mkdir(parents=True, exist_ok=True)
+    for entry in directory.iterdir():
+        if entry.is_dir() and not entry.is_symlink():
+            import shutil
+
+            shutil.rmtree(entry, ignore_errors=True)
+        else:
+            try:
+                entry.unlink()
+            except OSError:
+                pass
+
+
+def _ensure_sandbox_dir(sandbox: SandboxExecutor, path: str) -> None:
+    ensure = getattr(sandbox, "ensure_dir", None)
+    if callable(ensure):
+        ensure(path)
+        return
+    result = sandbox.docker_exec(
+        f"mkdir -p {shlex.quote(path)}", user="root", timeout=60
+    )
+    if not result.ok:
+        raise RuntimeError(
+            f"Failed to create {path} in verifier sandbox: "
+            f"{result.stderr.strip()[:1000]}"
+        )
+
+
+def _upload_artifacts_to_sandbox(
+    sandbox: SandboxExecutor,
+    artifacts: dict[str, Any] | None,
+    *,
+    run_dir: str | Path,
+) -> list[dict[str, Any]]:
+    """Copy collected artifacts into the verifier sandbox at their source paths.
+
+    ``/logs/artifacts`` is bind-mounted, so only artifacts collected outside the
+    convention directory need an explicit copy.
+    """
+    if not artifacts:
+        return []
+    from pathlib import PurePosixPath
+
+    run_path = Path(run_dir)
+    uploaded: list[dict[str, Any]] = []
+    for entry in artifacts.get("entries", []):
+        if entry.get("status") != "ok":
+            continue
+        source = entry.get("source")
+        if not isinstance(source, str) or _is_artifacts_dir_source(source):
+            continue
+        host_path = run_path / str(entry.get("destination", ""))
+        if not host_path.exists():
+            continue
+        parent = str(PurePosixPath(source).parent)
+        record = {"source": source, "host_path": str(host_path)}
+        try:
+            if entry.get("type") == "directory":
+                if parent not in ("", "/", "."):
+                    _ensure_sandbox_dir(sandbox, parent)
+                sandbox.upload_dir(host_path, source)
+            else:
+                if parent not in ("", "/", "."):
+                    _ensure_sandbox_dir(sandbox, parent)
+                else:
+                    _ensure_sandbox_dir(sandbox, "/")
+                sandbox.upload_file(host_path, source)
+            record["status"] = "ok"
+        except Exception as exc:  # best effort, like Harbor's artifact handoff
+            record["status"] = "failed"
+            record["error"] = f"{type(exc).__name__}: {exc}"
+            logger.debug("Artifact upload failed for %s", source, exc_info=True)
+        uploaded.append(record)
+    return uploaded
+
+
+def run_collect_hooks(
+    workspace: WorkspaceExecutor,
+    task: HarborTask,
+    *,
+    trial_dir: str | Path,
+    run_dir: str | Path,
+) -> dict[str, Any]:
+    """Run ``[[verifier.collect]]`` hooks in the agent environment.
+
+    Hooks run after the agent and before artifact collection, matching Harbor's
+    order.  Their stdout/stderr are persisted under the trial's verifier logs;
+    failures are returned (not raised) so the caller can classify the trial as a
+    verifier/infrastructure error instead of silently scoring it.
+    """
+    hooks = task.config.verifier.collect
+    if not hooks:
+        return {"status": "none", "hooks": []}
+    verifier_dir = Path(trial_dir) / "verifier"
+    verifier_dir.mkdir(parents=True, exist_ok=True)
+    results: list[dict[str, Any]] = []
+    first_error: str | None = None
+    for index, hook in enumerate(hooks):
+        result = workspace.docker_exec(
+            hook.command,
+            cwd=workspace.working_dir,
+            user=hook.user,
+            timeout=hook.timeout_sec,
+        )
+        log_path = verifier_dir / f"collect-{index}.log"
+        _write_text(
+            log_path,
+            f"$ {hook.command}\n{result.stdout}\n{result.stderr}\n"
+            f"[exit_code={result.exit_code} timed_out={result.timed_out} "
+            f"duration_sec={result.duration_sec:.3f}]\n",
+        )
+        status = "ok" if result.ok else "failed"
+        entry: dict[str, Any] = {
+            "command": hook.command,
+            "status": status,
+            "exit_code": result.exit_code,
+            "timed_out": result.timed_out,
+            "duration_sec": round(result.duration_sec, 3),
+            "log": _relative_to_run_dir(log_path, run_dir),
+        }
+        if status == "failed":
+            error = result.stderr.strip()[-2000:] or "collect hook failed"
+            entry["error"] = error
+            if first_error is None:
+                first_error = f"collect hook {index} failed: {error}"
+        results.append(entry)
+    return {
+        "status": "failed" if first_error else "ok",
+        "hooks": results,
+        "error": first_error,
+    }
+
+
+def apply_pre_verifier_failure(
+    outcome: dict[str, Any], collect: dict[str, Any]
+) -> None:
+    """Surface a failed collect hook as a verifier error, keeping raw scores."""
+    if collect.get("status") != "failed":
+        return
+    error = collect.get("error") or "collect hook failed"
+    if outcome.get("status") == STATUS_SCORED:
+        outcome["status"] = STATUS_VERIFIER_ERROR
+        outcome["error"] = error
+    elif outcome.get("error"):
+        outcome["error"] = f"{outcome['error']}; {error}"
+    else:
+        outcome["error"] = error
+
+
+def _default_sandbox_factory(
+    *,
+    image: VerifierImage,
+    task: HarborTask,
+    network_mode: str,
+    binds: list[tuple[str, str]],
+    env: dict[str, str],
+) -> SandboxExecutor:
+    return default_verifier_sandbox(
+        image=image,
+        task=task,
+        network_mode=network_mode,
+        binds=binds,
+        env=env,
+    )
+
+
+def run_separate_verifier(
+    task: HarborTask,
+    *,
+    trial_dir: str | Path,
+    run_dir: str | Path,
+    agent_image: str,
+    docker_image_prefix: str | None = None,
+    primary_reward_key: str = "reward",
+    timeout_override: float | None = None,
+    enabled: bool = True,
+    artifacts: dict[str, Any] | None = None,
+    sandbox_factory: Callable[..., SandboxExecutor] | None = None,
+    image_resolver: Callable[..., VerifierImage] | None = None,
+) -> dict[str, Any]:
+    """Run a separate verifier sandbox and return the structured outcome.
+
+    The verifier container is driven with ``docker exec`` and bind-mounted
+    ``/logs/{verifier,artifacts}``; it never needs the agent server or an egress
+    adapter, so ``no-network`` verifier tasks run with ``--network none``.
+    Never raises: grading failures are structured outcomes.
+    """
+    trial_path = Path(trial_dir)
+    verifier_dir = trial_path / "verifier"
+    artifacts_dir = trial_path / "artifacts"
+    verifier_dir.mkdir(parents=True, exist_ok=True)
+    artifacts_dir.mkdir(parents=True, exist_ok=True)
+    outcome = VerifierOutcome(
+        status=STATUS_SCORED,
+        log_dir=_relative_to_run_dir(verifier_dir, run_dir),
+        mode="separate",
+    )
+    if resolve_verifier_mode(task.config) != VERIFIER_MODE_SEPARATE:
+        outcome.status = STATUS_VERIFIER_ERROR
+        outcome.error = (
+            "run_separate_verifier called for a task whose verifier mode is shared"
+        )
+        outcome.finished_at = time.time()
+        _write_verifier_meta(verifier_dir, outcome)
+        return outcome.to_dict()
+
+    if not enabled:
+        outcome.status = STATUS_UNSCORED
+        outcome.finished_at = time.time()
+        _write_verifier_meta(verifier_dir, outcome)
+        return outcome.to_dict()
+
+    timeout = (
+        timeout_override
+        if timeout_override is not None
+        else task.config.verifier.timeout_sec
+    )
+    verifier_config = task.config.verifier
+    verifier_environment = verifier_config.environment
+    _agent_network, verifier_network = resolve_phase_network_modes(task.config)
+    container_env = resolve_env_templates(
+        {
+            **task.config.environment.env,
+            **(verifier_environment.env if verifier_environment else {}),
+        }
+    )
+    exec_env = resolve_env_templates(verifier_config.env)
+    sandbox: SandboxExecutor | None = None
+    started = time.monotonic()
+
+    try:
+        resolver = image_resolver or resolve_verifier_image
+        image = resolver(
+            task,
+            agent_image=agent_image,
+            docker_image_prefix=docker_image_prefix,
+            trial_dir=trial_path,
+        )
+        outcome.image = image.reference
+        outcome.image_digest = image.digest
+        workdir = resolve_effective_workdir(
+            verifier_environment.workdir if verifier_environment else None,
+            image_workdir(image.reference),
+        )
+        _clear_host_dir(verifier_dir)
+        binds = [
+            (str(verifier_dir), VERIFIER_SANDBOX_DIR),
+            (str(artifacts_dir), VERIFIER_ARTIFACTS_DIR),
+        ]
+        factory = sandbox_factory or _default_sandbox_factory
+        sandbox = factory(
+            image=image,
+            task=task,
+            network_mode=verifier_network,
+            binds=binds,
+            env=container_env,
+        )
+        starter = getattr(sandbox, "start", None)
+        if callable(starter):
+            starter()
+        uploaded = _upload_artifacts_to_sandbox(sandbox, artifacts, run_dir=run_dir)
+        if uploaded:
+            outcome.extra["artifact_handoff"] = uploaded
+        if image.baked_tests:
+            script = f"{VERIFIER_TESTS_DIR}/{task.test_script}"
+            if not sandbox.path_exists(script):
+                raise RuntimeError(
+                    f"Verifier image {image.reference!r} does not provide "
+                    f"{script}; tests/ upload is disabled for baked-tests images"
+                )
+            chmod = sandbox.docker_exec(
+                f"chmod +x {shlex.quote(script)}", user="root", timeout=120
+            )
+            if not chmod.ok:
+                raise RuntimeError(
+                    "Failed to make the verifier entrypoint executable: "
+                    f"{chmod.stderr.strip()[:1000]}"
+                )
+        else:
+            _install_tests(sandbox, task)
+
+        verification_started = time.monotonic()
+        exec_timeout = _remaining_budget(verification_started, timeout)
+        if exec_timeout <= 0:
+            raise TimeoutError(f"verifier exceeded its {timeout:g}s budget before exec")
+        result = sandbox.docker_exec(
+            _build_verifier_command(task.test_script),
+            cwd=workdir,
+            env=exec_env or None,
+            user=verifier_config.user,
+            timeout=exec_timeout,
+            kill_pattern=f"{VERIFIER_TESTS_DIR}/{task.test_script}",
+        )
+        outcome.exit_code = result.exit_code
+        outcome.timed_out = result.timed_out
+        outcome.duration_sec = result.duration_sec
+        _write_text(verifier_dir / "exec-stdout.txt", result.stdout)
+        _write_text(verifier_dir / "exec-stderr.txt", result.stderr)
+        outcome.stdout_file = _relative_to_run_dir(
+            verifier_dir / "exec-stdout.txt", run_dir
+        )
+        outcome.stderr_file = _relative_to_run_dir(
+            verifier_dir / "exec-stderr.txt", run_dir
+        )
+        test_stdout = verifier_dir / TEST_STDOUT
+        if test_stdout.exists():
+            outcome.test_stdout_file = _relative_to_run_dir(test_stdout, run_dir)
+
+        if result.timed_out:
+            outcome.status = STATUS_VERIFIER_TIMEOUT
+            outcome.error = f"Verifier timed out after {timeout:g}s"
+            _preserve_raw_rewards(outcome, verifier_dir, primary_reward_key)
+        else:
+            try:
+                rewards, reward_file = load_rewards(verifier_dir)
+            except (RewardParseError, RewardFileNotFoundError) as exc:
+                outcome.status = STATUS_VERIFIER_ERROR
+                outcome.error = str(exc)
+            else:
+                outcome.status = STATUS_SCORED
+                outcome.rewards = rewards
+                outcome.reward = select_primary_reward(rewards, primary_reward_key)
+                outcome.reward_file = reward_file
+                if outcome.reward is None:
+                    outcome.error = (
+                        f"Scored rewards have no primary key "
+                        f"{primary_reward_key!r}; available keys: "
+                        f"{sorted(rewards)}"
+                    )
+    except Exception as exc:  # grading must never retry the rollout
+        outcome.status = (
+            STATUS_VERIFIER_TIMEOUT
+            if isinstance(exc, TimeoutError)
+            else STATUS_VERIFIER_ERROR
+        )
+        outcome.error = f"{type(exc).__name__}: {exc}"
+        outcome.timed_out = outcome.status == STATUS_VERIFIER_TIMEOUT
+        logger.warning("Separate verifier failed for %s: %s", task.id, outcome.error)
+        _preserve_raw_rewards(outcome, verifier_dir, primary_reward_key)
+    finally:
+        if sandbox is not None:
+            cleanup = getattr(sandbox, "cleanup", None)
+            if callable(cleanup):
+                try:
+                    cleanup()
+                except Exception as exc:  # pragma: no cover - teardown best effort
+                    logger.warning("Verifier sandbox cleanup failed: %s", exc)
+        outcome.duration_sec = outcome.duration_sec or (time.monotonic() - started)
+        outcome.finished_at = time.time()
+        _write_verifier_meta(verifier_dir, outcome)
+    return outcome.to_dict()
 
 
 # ---------------------------------------------------------------------------
@@ -594,9 +1013,13 @@ __all__ = [
     "STATUS_UNSCORED",
     "STATUS_VERIFIER_ERROR",
     "STATUS_VERIFIER_TIMEOUT",
+    "SandboxExecutor",
     "VerifierOutcome",
     "WorkspaceExecutor",
+    "apply_pre_verifier_failure",
     "collect_artifacts",
+    "run_collect_hooks",
+    "run_separate_verifier",
     "load_rewards",
     "parse_reward_json_text",
     "parse_reward_text_text",
