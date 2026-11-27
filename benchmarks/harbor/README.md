@@ -270,6 +270,44 @@ Parity comparisons must replay the same known submission (oracle / no-op /
 bad patch) so model sampling is not a confound. Dataset revisions and
 reference commands are pinned in the comparison notes.
 
+## Training-data export
+
+Each trial already persists a full history at
+`trials/<id>/attempt-<n>/<execution-id>/history.json`, using the same schema as
+the other benchmarks' `*.history.json` dumps (`messages`, `model`, `tools`,
+`temperature`, `top_p`, `trajectories`, `test_result`). To build a training
+dataset from the trials that actually solved each task:
+
+```bash
+# 1) select passing histories (verifier "scored" + primary reward >= 1.0)
+python scripts/extract_harbor_histories.py <run-dir> [...] -o histories.jsonl
+
+# 2) flatten to one row per model-view trajectory segment, with loss masks
+python scripts/extract_trajectories_jsonl.py histories.jsonl trajectories.jsonl
+```
+
+`extract_harbor_histories.py` selection rules:
+
+* only `test_result.verifier.status == "scored"` trials (verifier errors,
+  timeouts, and `--skip-verifier` unscored trials are skipped, with the skip
+  reasons reported);
+* primary reward `>= --min-reward` (default `1.0`; use `0.0` to keep every
+  scored trial including zero-valued ones);
+* one history per instance id across all run dirs, keeping the highest reward
+  (ties: latest execution path). `--all-attempts` keeps every passing attempt.
+
+Other options: `--reward-key` selects on a named metric from
+`test_result.verifier.rewards` (e.g. `f2p`) instead of the primary reward, and
+`--dry-run` reports the selection without writing. `harbor-eval
+--success-threshold 1.0` reports the same pass-rate definition over the
+selected tasks.
+
+Harbor histories do not include SFT loss masks by default. Pass
+`--assistant-loss-mask` to fill the conventional mask on the original transcript
+(assistant turns = 1, system/user/tool = 0) while preserving any masks a custom
+rollout pipeline already wrote; the trajectory flattener then copies those masks
+onto each model-view segment.
+
 ## Deliberate deviations from Harbor v0.9.0
 
 | Area | This adapter | Harbor v0.9.0 |
