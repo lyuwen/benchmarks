@@ -31,23 +31,18 @@ import os
 import shlex
 import subprocess
 import tarfile
-import threading
 import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from urllib.request import urlopen
 
 from pydantic import Field, PrivateAttr
 
 from benchmarks.harbor.task import HealthcheckConfig
 from openhands.sdk.logger import get_logger
-from openhands.sdk.workspace import RemoteWorkspace
-from openhands.workspace.docker.workspace import (
-    check_port_available,
-    find_available_tcp_port,
-)
+from openhands.workspace import DockerWorkspace
+from openhands.workspace.docker.workspace import ContainerLaunchSpec
 
 
 logger = get_logger(__name__)
@@ -278,8 +273,22 @@ def _sanitize_name_suffix(value: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-class HarborDockerWorkspace(RemoteWorkspace):
-    """Remote workspace whose container is a Harbor task environment."""
+class HarborDockerWorkspace(DockerWorkspace):
+    """Egress-aware local Docker workspace for a Harbor task environment.
+
+    This subclasses the SDK :class:`DockerWorkspace` instead of re-implementing
+    the container launch, so Harbor's agent phase goes through exactly the same
+    network boundary and container lifecycle as the other benchmarks:
+    ``network_policy`` decides whether an nftables egress sidecar is started
+    (``no-network`` / allowlist modes) or the container keeps public
+    networking.  Harbor-specific launch details arrive through
+    ``_prepare_launch`` (agent-plugin volume, glibc-matched server env, task
+    env, cpus) and post-start steps (log dirs, environment upload, healthcheck).
+
+    Direct ``docker exec`` helpers are used for telemetry that must not go
+    through the agent server: the verifier, healthcheck, collect hooks, and
+    artifact/file transfer.
+    """
 
     base_image: str = Field(description="Resolved task image reference.")
     agent_plugin_image: str = Field(
@@ -294,36 +303,11 @@ class HarborDockerWorkspace(RemoteWorkspace):
     memory_mb: int | None = Field(
         default=None, description="Memory limit in MiB from [environment].memory_mb."
     )
-    memory_limit: str | None = Field(
-        default_factory=lambda: os.getenv("HARBOR_WORKSPACE_MEMORY_LIMIT", "14g"),
+    extra_hosts: dict[str, str] = Field(
+        default_factory=dict,
         description=(
-            "Fallback Docker memory limit when the task does not declare "
-            "memory_mb (the pinned SDK uses 14g for the agent server)."
-        ),
-    )
-    network_mode: str = Field(
-        default="public", description="Only 'public' is supported in Phase 1."
-    )
-    platform: str = Field(default="linux/amd64")
-    host_port: int | None = Field(
-        default=None, description="Host port for the agent server (auto by default)."
-    )
-    forward_env: list[str] = Field(
-        default_factory=list, description="Host env vars forwarded into the container."
-    )
-    detach_logs: bool = Field(
-        default=True, description="Stream container logs in a background thread."
-    )
-    image_pull_timeout_sec: float = Field(
-        default=1800.0, description="Timeout for pulling a missing task image."
-    )
-    startup_timeout_sec: float = Field(
-        default_factory=lambda: float(
-            os.getenv("HARBOR_WORKSPACE_STARTUP_TIMEOUT", "180")
-        ),
-        description=(
-            "Timeout for the injected agent server to become healthy "
-            "(HARBOR_WORKSPACE_STARTUP_TIMEOUT)."
+            "Hostname → IP mappings added via --add-host (egress sidecar modes "
+            "drop Docker's embedded DNS, so allowlisted hostnames must be pinned)."
         ),
     )
     healthcheck: HealthcheckConfig | None = Field(default=None)
@@ -334,98 +318,124 @@ class HarborDockerWorkspace(RemoteWorkspace):
             "after startup (Harbor's prebuilt-image post-start upload)."
         ),
     )
-    host: str = Field(default="", description="Set automatically after startup.")
+    image_pull_timeout_sec: float = Field(default=1800.0)
+    startup_timeout_sec: float = Field(
+        default_factory=lambda: float(
+            os.getenv("HARBOR_WORKSPACE_STARTUP_TIMEOUT", "180")
+        ),
+        description=(
+            "Timeout for the injected agent server to become healthy "
+            "(HARBOR_WORKSPACE_STARTUP_TIMEOUT)."
+        ),
+    )
 
-    _container_id: str | None = PrivateAttr(default=None)
     _plugin_container_name: str | None = PrivateAttr(default=None)
-    _logs_thread: threading.Thread | None = PrivateAttr(default=None)
-    _stop_logs: threading.Event = PrivateAttr(default_factory=threading.Event)
     _image_digest_value: str | None = PrivateAttr(default=None)
     _started_at: float = PrivateAttr(default=0.0)
 
-    # -- lifecycle ---------------------------------------------------------
+    # -- DockerWorkspace hooks -------------------------------------------
+
+    def get_image(self) -> str:
+        ensure_local_image(
+            self.base_image,
+            platform=self.platform,
+            timeout_sec=self.image_pull_timeout_sec,
+        )
+        self._image_digest_value = read_local_digest(self.base_image)
+        return self.base_image
+
+    def _prepare_launch(self, image: str) -> ContainerLaunchSpec:
+        from openhands.workspace.docker.flex_workspace import (
+            _detect_glibc_version,
+            _get_base_image_path,
+            _select_variant,
+        )
+
+        plugin_name = f"harbor-plugin-{uuid.uuid4().hex[:12]}"
+        created = self._run_docker(
+            ["create", "--name", plugin_name, self.agent_plugin_image, "true"],
+            timeout=600,
+        )
+        if created.returncode != 0:
+            raise RuntimeError(
+                "Failed to create the agent-plugin data container: "
+                f"{created.stderr.strip()[:2000]}"
+            )
+        self._plugin_container_name = plugin_name
+        try:
+            variant = _select_variant(_detect_glibc_version(image, self.platform))
+            variant_paths = (
+                (
+                    f"/agent-server/variants/{variant}/bin",
+                    f"/agent-server/variants/{variant}/lib",
+                )
+                if variant
+                else (None, None)
+            )
+            if variant:
+                logger.info("Using glibc variant %r for image %s", variant, image)
+            env = build_agent_server_env(
+                _get_base_image_path(image),
+                variant_paths,
+                extra_env={
+                    "OH_CONVERSATIONS_PATH": CONVERSATIONS_DIR,
+                    "OH_BASH_EVENTS_DIR": BASH_EVENTS_DIR,
+                    **self.task_env,
+                },
+            )
+        except BaseException:
+            self._release_launch_artifacts()
+            raise
+
+        extra_flags = ["--volumes-from", plugin_name]
+        for key, value in env.items():
+            extra_flags += ["-e", f"{key}={value}"]
+        if self.cpus:
+            extra_flags += ["--cpus", str(self.cpus)]
+        # The agent server runs from the image root; tool commands use the
+        # Harbor-effective working directory through RemoteWorkspace.
+        extra_flags += ["-w", "/"]
+        return ContainerLaunchSpec(
+            extra_flags=extra_flags,
+            entrypoint=[_AGENT_SERVER_PYTHON],
+            command=[
+                "-E",
+                "-m",
+                "openhands.agent_server",
+                "--host",
+                "0.0.0.0",
+                "--port",
+                str(AGENT_SERVER_PORT),
+            ],
+        )
+
+    def _release_launch_artifacts(self) -> None:
+        plugin_name = self._plugin_container_name
+        self._plugin_container_name = None
+        if plugin_name:
+            logger.info("Removing plugin data container: %s", plugin_name)
+            self._run_docker(["rm", "-f", plugin_name], timeout=60)
 
     def model_post_init(self, context: Any) -> None:
         self._started_at = time.monotonic()
+        if self.memory_mb:
+            object.__setattr__(self, "memory_limit", f"{self.memory_mb}m")
+        super().model_post_init(context)
         try:
-            if self.network_mode.lower() != "public":
-                raise ValueError(
-                    f"Unsupported workspace network_mode={self.network_mode!r}; "
-                    "only 'public' is supported."
-                )
-            self._prepare_image()
-            self._start_container(context)
             self._prepare_container_layout()
+            self._append_extra_hosts()
             if self.upload_environment_dir is not None:
                 self.upload_dir(self.upload_environment_dir, self.working_dir)
             if self.healthcheck is not None:
                 self.run_healthcheck(self.healthcheck)
         except BaseException:
-            # `prepare_workspace` has no workspace handle when startup raises, so
-            # any partially created containers must be removed here.
             self.cleanup()
             raise
 
-    @property
-    def container_id(self) -> str | None:
-        return self._container_id
-
-    @property
-    def image_digest(self) -> str | None:
-        return self._image_digest_value
-
-    @property
-    def conversations_dir(self) -> str:
-        return CONVERSATIONS_DIR
-
-    @property
-    def startup_duration_sec(self) -> float:
-        return max(0.0, time.monotonic() - self._started_at)
-
-    @property
-    def effective_memory_limit(self) -> str | None:
-        if self.memory_mb:
-            return f"{self.memory_mb}m"
-        return self.memory_limit
-
-    def __enter__(self) -> "HarborDockerWorkspace":
-        return self
-
-    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
-        self.cleanup()
-
-    def __del__(self) -> None:
-        try:
-            self.cleanup()
-        except Exception:  # pragma: no cover - interpreter teardown
-            pass
-
-    def cleanup(self) -> None:
-        """Remove the agent-server and plugin containers (idempotent)."""
-        self._stop_logs.set()
-        thread = self._logs_thread
-        if thread is not None and thread.is_alive():
-            thread.join(timeout=2)
-        self._logs_thread = None
-
-        container_id = self._container_id
-        self._container_id = None
-        if container_id:
-            logger.info("Removing Harbor agent container %s", container_id)
-            self._run_docker(["rm", "-f", container_id], timeout=120)
-
-        plugin_name = self._plugin_container_name
-        self._plugin_container_name = None
-        if plugin_name:
-            self._run_docker(["rm", "-f", plugin_name], timeout=60)
-
-        self._stop_logs = threading.Event()
-        try:
-            self.reset_client()
-        except Exception:  # pragma: no cover - best effort
-            pass
-
-    # -- docker plumbing ---------------------------------------------------
+    def _wait_for_health(self, timeout: float = 120.0) -> None:
+        super()._wait_for_health(
+            timeout=self.startup_timeout_sec if timeout == 120.0 else timeout
+        )
 
     def _run_docker(
         self,
@@ -457,225 +467,6 @@ class HarborDockerWorkspace(RemoteWorkspace):
                 f"{completed.stderr.strip()[:2000]}"
             )
         return completed
-
-    def _prepare_image(self) -> None:
-        inspect = self._run_docker(
-            ["image", "inspect", "--format", "{{.Id}}", self.base_image], timeout=60
-        )
-        if inspect.returncode != 0:
-            logger.info("Pulling task image %s", self.base_image)
-            pull = self._run_docker(
-                ["pull", "--platform", self.platform, self.base_image],
-                timeout=self.image_pull_timeout_sec,
-            )
-            if pull.returncode != 0:
-                raise RuntimeError(
-                    f"Failed to pull task image {self.base_image}: "
-                    f"{pull.stderr.strip()[:2000]}"
-                )
-        digest = self._run_docker(
-            [
-                "image",
-                "inspect",
-                "--format",
-                "{{if .RepoDigests}}{{index .RepoDigests 0}}{{else}}{{.Id}}{{end}}",
-                self.base_image,
-            ],
-            timeout=60,
-        )
-        self._image_digest_value = digest.stdout.strip() or None
-
-    def _start_container(self, context: Any) -> None:
-        if self.host_port is None:
-            self.host_port = find_available_tcp_port()
-        else:
-            self.host_port = int(self.host_port)
-        if self.host_port < 0 or not check_port_available(self.host_port):
-            raise RuntimeError(f"Host port {self.host_port} is not available")
-
-        docker_version = self._run_docker(["version"], timeout=30)
-        if docker_version.returncode != 0:
-            raise RuntimeError(
-                "Docker is not available. Please install and start Docker."
-            )
-
-        plugin_name = f"harbor-plugin-{uuid.uuid4().hex[:12]}"
-        created = self._run_docker(
-            ["create", "--name", plugin_name, self.agent_plugin_image, "true"],
-            timeout=600,
-        )
-        if created.returncode != 0:
-            raise RuntimeError(
-                "Failed to create the agent-plugin data container: "
-                f"{created.stderr.strip()[:2000]}"
-            )
-        self._plugin_container_name = plugin_name
-
-        variant_paths = self._detect_variant_paths()
-        env = build_agent_server_env(
-            self._base_image_path(),
-            variant_paths,
-            extra_env={
-                "OH_CONVERSATIONS_PATH": CONVERSATIONS_DIR,
-                "OH_BASH_EVENTS_DIR": BASH_EVENTS_DIR,
-                **self.task_env,
-            },
-        )
-        for key in self.forward_env:
-            if key in os.environ:
-                env.setdefault(key, os.environ[key])
-        for key, value in os.environ.items():
-            if key.startswith("OH_"):
-                env.setdefault(key, value)
-
-        container_name = f"harbor-agent-{uuid.uuid4().hex[:12]}"
-        flags = docker_run_flags(
-            name=container_name,
-            plugin_container_name=plugin_name,
-            host_port=self.host_port,
-            platform=self.platform,
-            env=env,
-            cpus=self.cpus,
-            memory_mb=self.memory_mb,
-            memory_limit=self.memory_limit,
-        )
-        run = self._run_docker(
-            [
-                "run",
-                *flags,
-                "--entrypoint",
-                _AGENT_SERVER_PYTHON,
-                self.base_image,
-                "-E",
-                "-m",
-                "openhands.agent_server",
-                "--host",
-                "0.0.0.0",
-                "--port",
-                str(AGENT_SERVER_PORT),
-            ],
-            timeout=300,
-        )
-        if run.returncode != 0:
-            raise RuntimeError(
-                "Failed to start the Harbor agent container: "
-                f"{run.stderr.strip()[:2000]}"
-            )
-        self._container_id = run.stdout.strip()
-        logger.info(
-            "Started Harbor agent container %s for image %s",
-            self._container_id,
-            self.base_image,
-        )
-
-        if self.detach_logs:
-            self._logs_thread = threading.Thread(
-                target=self._stream_docker_logs, daemon=True
-            )
-            self._logs_thread.start()
-
-        object.__setattr__(self, "host", f"http://localhost:{self.host_port}")
-        object.__setattr__(self, "api_key", None)
-        self._wait_for_health(timeout=self.startup_timeout_sec)
-        RemoteWorkspace.model_post_init(self, context)
-        logger.info("Harbor workspace ready at %s", self.host)
-
-    def _detect_variant_paths(self) -> tuple[str | None, str | None]:
-        """Select the plugin glibc variant directory for the base image."""
-        try:
-            from openhands.workspace.docker.flex_workspace import (
-                _detect_glibc_version,
-                _select_variant,
-            )
-        except Exception:  # pragma: no cover - pinned SDK always provides these
-            logger.debug("FlexWorkspace glibc helpers unavailable", exc_info=True)
-            return None, None
-        glibc_version = _detect_glibc_version(self.base_image, self.platform)
-        variant = _select_variant(glibc_version)
-        if not variant:
-            return None, None
-        return (
-            f"/agent-server/variants/{variant}/bin",
-            f"/agent-server/variants/{variant}/lib",
-        )
-
-    def _base_image_path(self) -> str:
-        try:
-            from openhands.workspace.docker.flex_workspace import (
-                _get_base_image_path,
-            )
-        except Exception:  # pragma: no cover - pinned SDK always provides these
-            return _DEFAULT_SYSTEM_PATH
-        return _get_base_image_path(self.base_image)
-
-    def _prepare_container_layout(self) -> None:
-        dirs = " ".join(shlex.quote(path) for path in _LOG_DIRS)
-        outcome = self.docker_exec(
-            f"mkdir -p {dirs} && chmod -R 777 /logs", user="root", timeout=60
-        )
-        if not outcome.ok:
-            raise RuntimeError(
-                "Failed to prepare /logs directories in the container: "
-                f"{outcome.stderr.strip()[:2000]}"
-            )
-
-    def _stream_docker_logs(self) -> None:
-        if not self._container_id:
-            return
-        try:
-            process = subprocess.Popen(
-                ["docker", "logs", "-f", self._container_id],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-            )
-        except OSError as exc:  # pragma: no cover - docker log streaming
-            logger.debug("Failed to stream docker logs: %s", exc)
-            return
-        if process.stdout is None:  # pragma: no cover - defensive
-            return
-        for line in iter(process.stdout.readline, ""):
-            if self._stop_logs.is_set():
-                break
-            if line:
-                logger.debug("[docker] %s", line.rstrip("\n"))
-        try:
-            process.terminate()
-        except OSError:  # pragma: no cover
-            pass
-
-    def _wait_for_health(self, timeout: float = 180.0) -> None:
-        start = time.monotonic()
-        health_url = f"http://127.0.0.1:{self.host_port}/health"
-        while time.monotonic() - start < timeout:
-            try:
-                with urlopen(health_url, timeout=1.0) as response:
-                    if 200 <= getattr(response, "status", 200) < 300:
-                        return
-            except Exception:
-                pass
-            if self._container_id:
-                state = self._run_docker(
-                    [
-                        "inspect",
-                        "-f",
-                        "{{.State.Running}}",
-                        self._container_id,
-                    ],
-                    timeout=30,
-                )
-                if state.stdout.strip() != "true":
-                    logs = self._run_docker(["logs", self._container_id], timeout=60)
-                    raise RuntimeError(
-                        "Harbor agent container stopped unexpectedly. Logs:\n"
-                        f"{logs.stdout}\n{logs.stderr}"
-                    )
-            time.sleep(1)
-        raise RuntimeError(
-            f"Harbor agent server did not become healthy within {timeout}s"
-        )
-
-    # -- direct container execution ---------------------------------------
 
     def docker_exec(
         self,
@@ -795,6 +586,37 @@ class HarborDockerWorkspace(RemoteWorkspace):
             time.sleep(max(0.0, interval))
 
     # -- file transfer -----------------------------------------------------
+
+    def _append_extra_hosts(self) -> None:
+        """Pin allowlisted hostnames in the running container's /etc/hosts.
+
+        Docker rejects ``--add-host`` together with the sidecar's
+        ``--network container:`` mode, and sidecar policies drop Docker's
+        embedded DNS, so the mapping is appended after start instead. The
+        agent server resolves lazily, so the entry is in place before the
+        agent phase.
+        """
+        for hostname, address in self.extra_hosts.items():
+            entry = shlex.quote(f"{address} {hostname}")
+            outcome = self.docker_exec(
+                f"echo {entry} >> /etc/hosts", user="root", timeout=60
+            )
+            if not outcome.ok:
+                raise RuntimeError(
+                    f"Failed to pin {hostname} -> {address} in /etc/hosts: "
+                    f"{outcome.stderr[:1000]}"
+                )
+
+    def _prepare_container_layout(self) -> None:
+        dirs = " ".join(shlex.quote(path) for path in _LOG_DIRS)
+        outcome = self.docker_exec(
+            f"mkdir -p {dirs} && chmod -R 777 /logs", user="root", timeout=60
+        )
+        if not outcome.ok:
+            raise RuntimeError(
+                "Failed to prepare /logs directories in the container: "
+                f"{outcome.stderr.strip()[:2000]}"
+            )
 
     def _chown_to_host_user(self, remote_path: str) -> None:
         if not self._container_id or not hasattr(os, "getuid"):
@@ -923,6 +745,22 @@ class HarborDockerWorkspace(RemoteWorkspace):
             f"test -e {shlex.quote(remote_path)}", user="root", timeout=60
         )
         return outcome.exit_code == 0
+
+    @property
+    def image_digest(self) -> str | None:
+        return self._image_digest_value
+
+    @property
+    def container_id(self) -> str | None:
+        return self._container_id
+
+    @property
+    def startup_duration_sec(self) -> float:
+        return max(0.0, time.monotonic() - self._started_at)
+
+    @property
+    def conversations_dir(self) -> str:
+        return CONVERSATIONS_DIR
 
 
 def _as_text(value: bytes | str | None) -> str:

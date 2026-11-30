@@ -378,7 +378,7 @@ def test_capabilities_allow_separate_verifier(tmp_path: Path) -> None:
     evaluator._validate_task_capabilities()
 
 
-def test_capabilities_reject_no_network_agent(tmp_path: Path) -> None:
+def test_capabilities_allow_no_network_agent(tmp_path: Path) -> None:
     dataset = tmp_path / "dataset"
     write_task(
         dataset,
@@ -391,5 +391,127 @@ def test_capabilities_reject_no_network_agent(tmp_path: Path) -> None:
     )
     evaluator = _evaluation(tmp_path / "run", dataset)
     evaluator.prepare_instances()
-    with pytest.raises(HarborTaskError, match="network-modes"):
+    evaluator._validate_task_capabilities()
+
+
+def test_capabilities_reject_conflicting_env_network_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dataset = tmp_path / "dataset"
+    write_task(
+        dataset,
+        "offline",
+        task_toml=(
+            'schema_version = "1.3"\n\n'
+            '[agent]\nnetwork_mode = "no-network"\n\n'
+            '[environment]\ndocker_image = "img"\n'
+        ),
+    )
+    monkeypatch.setenv("OH_NETWORK_MODE", "public")
+    evaluator = _evaluation(tmp_path / "run", dataset)
+    evaluator.prepare_instances()
+    with pytest.raises(HarborTaskError, match="unsupported agent network"):
         evaluator._validate_task_capabilities()
+
+
+def test_resolved_network_policy_per_mode(tmp_path: Path) -> None:
+    from benchmarks.harbor.run_infer import resolve_task_network_policy
+
+    dataset = tmp_path / "dataset"
+    write_task(dataset, "public")
+    public_task = load_tasks(dataset).tasks[0]
+    policy, mode, digest, extra_hosts, effective_mode = resolve_task_network_policy(
+        public_task
+    )
+    assert mode == "public"
+    assert effective_mode == "public"
+    assert policy.requires_sidecar is False
+    assert digest is None
+    assert extra_hosts == {}
+
+    offline_root = tmp_path / "offline"
+    write_task(
+        offline_root,
+        "offline",
+        task_toml=(
+            'schema_version = "1.3"\n\n'
+            '[agent]\nnetwork_mode = "no-network"\n\n'
+            '[environment]\ndocker_image = "img"\n'
+        ),
+    )
+    offline_task = load_tasks(offline_root).tasks[0]
+    policy, mode, digest, extra_hosts, effective_mode = resolve_task_network_policy(
+        offline_task
+    )
+    assert mode == "no-network"
+    assert effective_mode == "no-network"
+    assert policy.requires_sidecar is True
+    assert digest is not None
+    assert extra_hosts == {}
+
+    # A public model endpoint is added as a harness-managed allowlist entry so
+    # the in-container agent server can still reach it under no-network.
+    (
+        policy,
+        mode,
+        digest,
+        extra_hosts,
+        effective_mode,
+    ) = resolve_task_network_policy(offline_task, "https://203.0.113.10:8443/v1")
+    assert mode == "no-network"
+    assert effective_mode == "static-allowlist"
+    assert [endpoint.ports for endpoint in policy.allowed_endpoints] == [(8443,)]
+    assert digest is not None
+
+    # A model endpoint already in the internal 10.0.0.0/8 baseline needs no
+    # extra rules.
+    policy, mode, digest, extra_hosts, effective_mode = resolve_task_network_policy(
+        offline_task, "http://10.1.2.3:8000/v1"
+    )
+    assert effective_mode == "no-network"
+    assert policy.allowed_endpoints == ()
+
+
+def test_capabilities_reject_shared_verifier_network_mismatch(
+    tmp_path: Path,
+) -> None:
+    dataset = tmp_path / "dataset"
+    write_task(
+        dataset,
+        "mismatch",
+        task_toml=(
+            'schema_version = "1.3"\n\n'
+            '[verifier]\nnetwork_mode = "no-network"\n\n'
+            '[environment]\ndocker_image = "img"\n'
+        ),
+    )
+    evaluator = _evaluation(tmp_path / "run", dataset)
+    evaluator.prepare_instances()
+    with pytest.raises(HarborTaskError, match="shared verifier requires network_mode"):
+        evaluator._validate_task_capabilities()
+
+
+def test_llm_egress_config_for_public_and_internal_endpoints() -> None:
+    from benchmarks.harbor.run_infer import _llm_egress_config
+
+    endpoints, extra_hosts = _llm_egress_config("https://203.0.113.10:8443/v1")
+    assert len(endpoints) == 1
+    assert endpoints[0].protocol == "tcp"
+    assert endpoints[0].ports == (8443,)
+    assert extra_hosts == {}
+
+    assert _llm_egress_config("http://10.1.2.3:8000/v1") == ((), {})
+    assert _llm_egress_config(None) == ((), {})
+    assert _llm_egress_config("not-a-url") == ((), {})
+
+
+def test_llm_egress_config_pins_hostname(monkeypatch: pytest.MonkeyPatch) -> None:
+    from benchmarks.harbor import run_infer
+
+    def fake_getaddrinfo(*args, **kwargs):  # noqa: ANN002, ANN003
+        return [(2, 1, 6, "", ("203.0.113.10", 443))]
+
+    monkeypatch.setattr(run_infer.socket, "getaddrinfo", fake_getaddrinfo)
+    endpoints, extra_hosts = run_infer._llm_egress_config("https://api.example.test/v1")
+    assert [endpoint.ports for endpoint in endpoints] == [(443,)]
+    assert extra_hosts == {"api.example.test": "203.0.113.10"}

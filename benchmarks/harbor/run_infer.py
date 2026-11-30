@@ -10,8 +10,10 @@ Example::
         --tasks-path thirdparty/CalibForge/multi_solver \
         --num-workers 4 --n-limit 10 --max-attempts 1 --max-retries 0
 
-Phase 1 supports single-container, single-step tasks with a shared verifier.
-Everything else is rejected during task loading/preflight (see
+Supports single-container, single-step tasks with shared or separate verifier
+sandboxes, collect hooks, artifact handoff, and per-task egress policy
+(``public`` / ``no-network``) enforced by the SDK Docker workspace network
+boundary. Unsupported task features are rejected during loading/preflight (see
 ``benchmarks/harbor/task.py``) instead of being silently relaxed.
 """
 
@@ -20,13 +22,16 @@ from __future__ import annotations
 import json
 import os
 import shlex
+import socket
 import subprocess
 import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from ipaddress import IPv4Network
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from omegaconf import OmegaConf
 from pydantic import Field, PrivateAttr
@@ -49,6 +54,7 @@ from benchmarks.harbor.task import (
     check_resume_compatible,
     compute_run_settings_hash,
     load_tasks,
+    normalize_network_mode,
     resolve_env_templates,
     resolve_phase_network_modes,
     resolve_verifier_mode,
@@ -85,12 +91,22 @@ from benchmarks.utils.trajectory import (
     pruning_metadata,
     resolve_pruning_config,
 )
+from benchmarks.utils.workspace_network import resolve_network_policy
 from openhands.sdk import LLM, Agent, BaseConversation, Conversation, get_logger
 from openhands.sdk.conversation.state import ConversationExecutionStatus
 from openhands.sdk.event.llm_convertible.system import SystemPromptEvent
 from openhands.sdk.tool.tool import ToolDefinition
 from openhands.sdk.workspace import RemoteWorkspace
 from openhands.tools.preset.default import get_default_tools
+from openhands.workspace.docker.network_policy import (
+    AllowedEndpoint,
+    WorkspaceNetworkPolicy,
+    parse_network_mode,
+)
+from openhands.workspace.docker.nftables_renderer import (
+    policy_digest,
+    render_rules,
+)
 
 
 logger = get_logger(__name__)
@@ -204,6 +220,110 @@ def _write_build_log(trial_dir: str | Path, text: str) -> None:
         logger.debug("Failed to write image build log", exc_info=True)
 
 
+def _llm_egress_config(
+    base_url: str | None,
+) -> tuple[tuple[AllowedEndpoint, ...], dict[str, str]]:
+    """Harness-managed egress allowlist for the model API endpoint.
+
+    Harbor's ``no-network`` mode only permits the internal 10.0.0.0/8 baseline,
+    where the reference deployment hosts its LLM proxy. When the configured
+    model endpoint is *public* (e.g. an external provider), the agent server
+    inside the task container still needs to reach it; otherwise no model call
+    can succeed and the phase cannot be benchmarked at all. The harness
+    therefore adds exactly the model endpoint (IPs + port) to a
+    ``static-allowlist`` policy and pins the model hostname via ``--add-host``
+    (sidecar modes drop Docker's embedded DNS). No general internet egress is
+    allowed.
+
+    Returns ``(allowed_endpoints, extra_hosts)``; an endpoint already inside
+    the 10.0.0.0/8 baseline yields no exception.
+    """
+    if not base_url:
+        return (), {}
+    parsed = urlparse(base_url)
+    host = parsed.hostname
+    if not host:
+        return (), {}
+    try:
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    except ValueError:
+        return (), {}
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:  # pragma: no cover - depends on DNS
+        logger.warning(
+            "Could not resolve LLM endpoint %r for egress allowlisting: %s",
+            host,
+            exc,
+        )
+        return (), {}
+    addresses = sorted(
+        {
+            address
+            for info in infos
+            if isinstance(address := info[4][0], str) and ":" not in address
+        }
+    )
+    if not addresses:
+        return (), {}
+    internal = IPv4Network("10.0.0.0/8")
+    try:
+        if all(
+            IPv4Network(f"{address}/32").subnet_of(internal) for address in addresses
+        ):
+            # The reference internal LLM proxy is already covered by the
+            # no-network baseline.
+            return (), {}
+    except ValueError:  # pragma: no cover - malformed address
+        return (), {}
+    endpoints = tuple(
+        AllowedEndpoint(
+            destination=IPv4Network(f"{address}/32"),
+            protocol="tcp",
+            ports=(port,),
+            description="harness-llm-api",
+        )
+        for address in addresses
+    )
+    extra_hosts = {} if host in addresses else {host: addresses[0]}
+    return endpoints, extra_hosts
+
+
+def resolve_task_network_policy(
+    task: HarborTask,
+    llm_base_url: str | None = None,
+) -> tuple[WorkspaceNetworkPolicy, str, str | None, dict[str, str], str]:
+    """Resolve a task's agent-phase egress policy for the Docker backend.
+
+    ``[agent].network_mode`` (falling back to the environment baseline) is
+    translated into the SDK policy. ``OH_NETWORK_MODE`` on the host must agree
+    when set, so a run cannot silently mix an environment-wide mode with the
+    per-task requirement. A ``no-network`` task whose model endpoint is public
+    is promoted to ``static-allowlist`` covering just that endpoint (see
+    :func:`_llm_egress_config`).
+
+    Returns ``(policy, task_mode, digest, extra_hosts, effective_policy_mode)``.
+    """
+    agent_mode, _verifier_mode = resolve_phase_network_modes(task.config)
+    mode = parse_network_mode(agent_mode)
+    extra_hosts: dict[str, str] = {}
+    effective_mode: str = str(mode)
+    if mode == "no-network":
+        endpoints, extra_hosts = _llm_egress_config(llm_base_url)
+        if endpoints:
+            policy = WorkspaceNetworkPolicy(
+                mode="static-allowlist", allowed_endpoints=endpoints
+            )
+            effective_mode = "static-allowlist"
+        else:
+            policy = WorkspaceNetworkPolicy(mode="no-network")
+    else:
+        policy = WorkspaceNetworkPolicy(mode=mode)
+    policy = resolve_network_policy("docker", explicit=policy)
+    digest = policy_digest(render_rules(policy)) if policy.requires_sidecar else None
+    return policy, str(mode), digest, extra_hosts, effective_mode
+
+
 # ---------------------------------------------------------------------------
 # Evaluation
 # ---------------------------------------------------------------------------
@@ -243,6 +363,22 @@ class HarborEvaluation(Evaluation):
         :meth:`run` after ``prepare_instances``.
         """
         os.makedirs(self.metadata.eval_output_dir, exist_ok=True)
+        # A previous run killed hard cannot have cleaned up its egress sidecar
+        # or network; reclaim those before this run starts.
+        try:
+            from openhands.workspace.docker.egress_runtime import (
+                reconcile_orphans,
+            )
+
+            reclaimed = reconcile_orphans()
+            if reclaimed:
+                logger.info(
+                    "Reclaimed %d orphaned egress workspace(s): %s",
+                    len(reclaimed),
+                    ", ".join(reclaimed),
+                )
+        except Exception as exc:  # pragma: no cover - best effort
+            logger.debug("Egress orphan reconciliation failed: %s", exc)
 
     def run(self, *, on_result: OnResult | None = None) -> list[EvalOutput]:
         self.prepare_instances()
@@ -251,28 +387,64 @@ class HarborEvaluation(Evaluation):
         return super().run(on_result=on_result)
 
     def _validate_task_capabilities(self) -> None:
-        """Reject tasks whose execution features this build cannot honor yet.
+        """Validate per-task execution capabilities before starting workers.
 
-        Separate verifiers (including ``no-network`` verifier sandboxes) and
-        collect hooks are supported.  A ``no-network`` **agent** phase still
-        requires the egress-control backend from the network-modes work, so it
-        is rejected before any worker starts instead of silently relaxing the
-        task's requirement.
+        Agent egress policies are resolved here, so an unsupported or
+        conflicting network configuration fails the run before any container is
+        created instead of degrading to public networking. Separate verifier
+        sandboxes (including ``no-network`` verifiers), collect hooks, and
+        bucket/``no-network`` agent phases are supported.
         """
         assert self._task_set is not None
-        unsupported = []
+        errors: list[tuple[str, str]] = []
         for task in self._task_set.tasks:
-            agent_network, _verifier_network = resolve_phase_network_modes(task.config)
-            if agent_network != "public":
-                unsupported.append((task.id, agent_network))
-        if unsupported:
-            task_id, mode = unsupported[0]
+            try:
+                resolve_task_network_policy(task, self.metadata.llm.base_url)
+            except ValueError as exc:
+                errors.append((task.id, str(exc)))
+                continue
+            agent_mode, _ = resolve_phase_network_modes(task.config)
+            if resolve_verifier_mode(task.config) == VERIFIER_MODE_SEPARATE:
+                continue
+            # A shared verifier runs inside the agent container, so it cannot
+            # have a different network policy. Only an explicit verifier (or
+            # environment baseline) requirement can conflict; when nothing is
+            # specified the verifier simply shares the agent's policy.
+            config = task.config
+            verifier_config = config.verifier
+            verifier_override = verifier_config.network_mode
+            if (
+                verifier_config.environment is not None
+                and verifier_config.environment.network_mode is not None
+            ):
+                verifier_override = (
+                    verifier_override or verifier_config.environment.network_mode
+                )
+            desired_verifier_mode = normalize_network_mode(verifier_override)
+            if desired_verifier_mode is None:
+                desired_verifier_mode = normalize_network_mode(
+                    config.environment.network_mode
+                )
+            if desired_verifier_mode is None and not config.environment.allow_internet:
+                desired_verifier_mode = "no-network"
+            if (
+                desired_verifier_mode is not None
+                and desired_verifier_mode != agent_mode
+            ):
+                errors.append(
+                    (
+                        task.id,
+                        "shared verifier requires network_mode="
+                        f"{desired_verifier_mode!r} but the agent container has "
+                        f"network_mode={agent_mode!r}; use a separate verifier "
+                        "sandbox for a different verifier network policy",
+                    )
+                )
+        if errors:
+            task_id, message = errors[0]
             raise HarborTaskError(
-                f"{len(unsupported)} task(s) require agent network_mode={mode!r} "
-                f"(first: {task_id!r}). No-network agent execution needs the "
-                "egress-control backend from the network-modes work and is not "
-                "available in this build; separate verifier sandboxes and "
-                "collect hooks are supported."
+                f"{len(errors)} task(s) have an unsupported agent network "
+                f"configuration (first: {task_id!r}): {message}"
             )
 
     def prepare_instances(self) -> list[EvalInstance]:
@@ -326,6 +498,21 @@ class HarborEvaluation(Evaluation):
             run_settings_hash=run_settings_hash,
         )
         manifest_file = write_task_manifest(output_dir, self._task_set)
+        resolved_policies = [
+            resolve_task_network_policy(task, self.metadata.llm.base_url)
+            for task in self._task_set.tasks
+        ]
+        network_modes = sorted({resolved[1] for resolved in resolved_policies})
+        effective_policy_modes = sorted({resolved[4] for resolved in resolved_policies})
+        if len(network_modes) == 1:
+            self.metadata.network_mode = network_modes[0]
+            self.metadata.network_policy_digest = (
+                resolved_policies[0][2] if resolved_policies else None
+            )
+        else:
+            # A run may mix modes; each trial records its own effective policy.
+            self.metadata.network_mode = "mixed"
+            self.metadata.network_policy_digest = None
         self.metadata.details = {
             "harbor": {
                 "reference_version": HARBOR_REFERENCE_VERSION,
@@ -337,6 +524,8 @@ class HarborEvaluation(Evaluation):
                 "manifest_hash": self._task_set.manifest_hash,
                 "run_settings_hash": run_settings_hash,
                 "run_settings": run_settings,
+                "network_modes": network_modes,
+                "network_policy_modes": effective_policy_modes,
             }
         }
         metadata_file = output_dir / "metadata.json"
@@ -401,6 +590,13 @@ class HarborEvaluation(Evaluation):
             task.config.environment.workdir, image_workdir(image.reference)
         )
         task_env = resolve_env_templates(task.config.environment.env)
+        (
+            network_policy,
+            agent_network_mode,
+            network_policy_digest,
+            network_extra_hosts,
+            effective_policy_mode,
+        ) = resolve_task_network_policy(task, self.metadata.llm.base_url)
         settings = {
             "image": image.reference,
             "image_digest": image.digest,
@@ -412,7 +608,10 @@ class HarborEvaluation(Evaluation):
             "storage_mb": task.config.environment.storage_mb,
             "agent_plugin_image": self.agent_plugin_image,
             "env_keys": sorted(task_env),
-            "network_mode": "public",
+            "network_mode": agent_network_mode,
+            "network_policy_mode": effective_policy_mode,
+            "network_policy_digest": network_policy_digest,
+            "network_extra_hosts": sorted(network_extra_hosts),
             "agent_timeout_sec": self._agent_timeout(task),
             "verifier_timeout_sec": self._verifier_timeout(task),
             "verifier_mode": resolve_verifier_mode(task.config),
@@ -433,9 +632,11 @@ class HarborEvaluation(Evaluation):
             task_env=task_env,
             cpus=task.config.environment.cpus,
             memory_mb=task.config.environment.memory_mb,
-            memory_limit=self.workspace_memory_limit,
+            memory_limit=self.workspace_memory_limit or "14g",
             healthcheck=task.config.environment.healthcheck,
             upload_environment_dir=environment_upload,
+            network_policy=network_policy,
+            extra_hosts=network_extra_hosts,
             forward_env=list(forward_env or []),
             detach_logs=self.detach_docker_logs,
         )
@@ -606,6 +807,9 @@ class HarborEvaluation(Evaluation):
                 "image_built": settings.get("image_built"),
                 "workdir": settings.get("workdir"),
                 "verifier_mode": verifier_mode,
+                "network_mode": settings.get("network_mode"),
+                "network_policy_mode": settings.get("network_policy_mode"),
+                "network_policy_digest": settings.get("network_policy_digest"),
                 "effective_settings": settings,
             },
             "task": {

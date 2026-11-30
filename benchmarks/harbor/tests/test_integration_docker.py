@@ -27,6 +27,7 @@ from benchmarks.harbor.workspace import (
     HarborDockerWorkspace,
     resolve_effective_workdir,
 )
+from openhands.workspace.docker.network_policy import WorkspaceNetworkPolicy
 
 
 PLUGIN_IMAGE = os.getenv("HARBOR_TEST_AGENT_PLUGIN_IMAGE", "openhands/agent-plugin")
@@ -224,3 +225,34 @@ def _build_fixture_image(task, tmp_path: Path) -> str:
 
 if __name__ == "__main__":  # pragma: no cover
     sys.exit(pytest.main([__file__, "-v"]))
+
+
+def test_no_network_workspace_blocks_egress(tmp_path: Path) -> None:
+    """A no-network policy keeps the agent server reachable but blocks egress."""
+    _require_docker()
+    egress_image = os.getenv("OH_EGRESS_IMAGE", "openhands-egress-static:dev")
+    if not _image_exists(egress_image):
+        pytest.skip(
+            f"egress sidecar image {egress_image!r} is not available locally "
+            "(set OH_EGRESS_IMAGE)"
+        )
+    workspace = HarborDockerWorkspace(
+        base_image=BASE_IMAGE,
+        working_dir="/",
+        agent_plugin_image=PLUGIN_IMAGE,
+        memory_mb=768,
+        network_policy=WorkspaceNetworkPolicy(mode="no-network"),
+        detach_logs=False,
+    )
+    try:
+        reachable = workspace.execute_command("echo agent-server-ok", timeout=60)
+        assert "agent-server-ok" in reachable.stdout
+
+        egress = workspace.execute_command(
+            "timeout 5 bash -c 'cat < /dev/null > /dev/tcp/1.1.1.1/443' "
+            "&& echo NET_OK || echo NET_BLOCKED",
+            timeout=30,
+        )
+        assert "NET_BLOCKED" in egress.stdout
+    finally:
+        workspace.cleanup()
