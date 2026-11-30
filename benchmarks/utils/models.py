@@ -91,6 +91,17 @@ class EvalMetadata(BaseModel):
             "Extra keyword arguments forwarded to the selected condenser backend."
         ),
     )
+    network_mode: str = Field(
+        default="public",
+        description=(
+            "Resolved workspace egress mode (from OH_NETWORK_MODE). Persisted "
+            "so historical runs do not depend on a changing implicit value."
+        ),
+    )
+    network_policy_digest: str | None = Field(
+        default=None,
+        description="SHA-256 of the rendered nftables policy, if any.",
+    )
 
 
 EvalInstanceID = str

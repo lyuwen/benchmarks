@@ -46,7 +46,6 @@ from benchmarks.utils.models import (
     EvalMetadata,
     EvalOutput,
 )
-from benchmarks.utils.network_isolation import maybe_disable_network
 from benchmarks.utils.trajectory import (
     build_messages,
     build_trajectories,
@@ -273,7 +272,6 @@ class SWEBenchEvaluation(Evaluation):
                 forward_env=forward_env or [],
                 resource_factor=resource_factor,
                 init_timeout=startup_timeout,
-                startup_wait_timeout=startup_timeout,
             )
         else:
             raise ValueError(
@@ -304,7 +302,6 @@ class SWEBenchEvaluation(Evaluation):
                 else:
                     logger.debug("Ran httpbin setup command '%s': %s", cmd, res.stdout)
 
-        maybe_disable_network(workspace)
         return workspace
 
     # ---- Hook: evaluate one instance ---------------------------------------------
