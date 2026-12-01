@@ -7,12 +7,19 @@ artifacts, result records); Harbor supplies the task specification and the
 verifier contract. No part of the `harbor` Python package is imported, so this
 adapter cannot conflict with the SDK dependency tree.
 
-Two entry points are registered in `pyproject.toml`:
+Four entry points are registered in `pyproject.toml`:
 
 | Command | Module | Purpose |
 |---|---|---|
-| `harbor-infer` | `benchmarks.harbor.run_infer` | Run inference + verification for selected tasks. |
+| `harbor-infer` | `benchmarks.harbor.run_infer` | OpenHands agent: run inference + verification for selected tasks. |
+| `harbor-infer-harnesses` | `benchmarks.harbor.run_infer_harnesses` | Blackbox harness (Claude Code / DeepSeek Harness) inside the task container. |
+| `harbor-infer-miniswe` | `benchmarks.harbor.run_infer_miniswe` | mini-swe-agent loop over the provisioned Harbor workspace. |
 | `harbor-eval` | `benchmarks.harbor.eval_infer` | Summarize persisted results (never re-runs inference). |
+
+All three inference entry points share Harbor's workspace provisioning (task
+env, cpus/memory, healthcheck, network policy), collect hooks, artifact
+collection, verifier execution, trial records, and resume behaviour. They
+differ only in the agent loop.
 
 ## Pinned reference
 
@@ -293,6 +300,42 @@ the row is a top-level error. `output_errors.jsonl` retains those errors for
 reporting, but a plain resume does not retry every infrastructure failure.
 Explicit grading replay (Phase 2) will mint a new grading id without
 overwriting the original records.
+
+## Alternative agent loops (harnesses / mini-swe-agent)
+
+**Blackbox harnesses** install a pinned external agent CLI (Claude Code or
+DeepSeek Harness) inside the Harbor task container and capture its model traffic
+through the vendored `rollout-manager` proxy:
+
+```bash
+uv run harbor-infer-harnesses .llm_config/model.json \
+  --tasks-path thirdparty/deep-swe/tasks --n-limit 1 --num-workers 1 \
+  --harness claude-code --agent-timeout 7200
+# --harness deepseek-harness is the other supported implementation
+```
+
+Constraints: the task must declare `[metadata].base_commit_hash` (SWE-style git
+baseline used to reset the checkout and extract a patch), and its agent network
+mode must be `public` because the harness reaches the rollout-manager proxy on
+the host. The harness distribution is cached on the host
+(`HARNESS_DIST_CACHE_DIR`, default `~/.cache/openhands-benchmarks/harness-dist`)
+and `--harness-dist-mode mount` can bind-mount it for large local runs.
+
+**mini-swe-agent** runs its agent loop on the host and drives the provisioned
+container through the OpenHands workspace API; the model calls happen in the
+benchmark process, so Harbor `no-network` tasks are supported. Install the
+optional dependency and run:
+
+```bash
+uv sync --extra miniswe
+uv run harbor-infer-miniswe .llm_config/model.json \
+  --tasks-path thirdparty/deep-swe/tasks --n-limit 1 --num-workers 1
+```
+
+mini's submitted patch is recorded in the trial history
+(`miniswe` metadata + `git_patch`), and for tasks with a declared base commit
+the checkout is reset before the rollout and committed afterwards so Harbor
+collect hooks (e.g. DeepSWE's `git diff <base> HEAD`) see the agent's work.
 
 ## `harbor-eval` methodology
 

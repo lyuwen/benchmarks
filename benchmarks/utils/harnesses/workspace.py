@@ -132,6 +132,7 @@ class DockerContainerWorkspace:
         host_alias: str,
         gateway_ip: str | None,
         docker_bin: str = DEFAULT_DOCKER_BIN,
+        owns_container: bool = True,
     ) -> None:
         self.image = image
         self.container_name = container_name
@@ -140,6 +141,7 @@ class DockerContainerWorkspace:
         self.host_alias = host_alias
         self.gateway_ip = gateway_ip
         self.docker_bin = docker_bin
+        self._owns_container = owns_container
         self._cleaned_up = False
 
     # -------------------- lifecycle ---------------------------------------
@@ -240,10 +242,56 @@ class DockerContainerWorkspace:
             "--rollout-bind-host and use a local Docker daemon"
         )
 
+    @classmethod
+    def attach(
+        cls,
+        *,
+        image: str,
+        container_id: str,
+        working_dir: str = "/",
+        host_alias: str | None = None,
+        gateway_ip: str | None = None,
+        docker_bin: str = DEFAULT_DOCKER_BIN,
+    ) -> "DockerContainerWorkspace":
+        """Wrap an already-running task container that the caller owns.
+
+        Used by benchmark backends (e.g. Harbor) whose workspace already
+        provisioned the container (env, cpus/memory, egress, healthcheck) and
+        will release it themselves. ``cleanup()`` is a no-op for attached
+        workspaces; the caller must stop the container.
+        """
+        if not _is_running(container_id, docker_bin=docker_bin):
+            raise WorkspaceError(
+                f"Cannot attach harness workspace: container {container_id} is "
+                "not running"
+            )
+        resolved_gateway = gateway_ip
+        if resolved_gateway is None:
+            resolved_gateway = docker_network_gateway(docker_bin=docker_bin)
+        workspace = cls(
+            image=image,
+            container_name=container_id[:12],
+            container_id=container_id,
+            working_dir=working_dir,
+            host_alias=host_alias or "",
+            gateway_ip=resolved_gateway,
+            docker_bin=docker_bin,
+            owns_container=False,
+        )
+        workspace.host_alias = host_alias or workspace.resolve_host_alias()
+        logger.info(
+            "Attached harness workspace to existing container %s (%s)",
+            container_id[:12],
+            workspace.host_alias,
+        )
+        return workspace
+
     def cleanup(self) -> None:
         if self._cleaned_up:
             return
         self._cleaned_up = True
+        if not self._owns_container:
+            return
         _remove_container(self.container_id, docker_bin=self.docker_bin)
 
     def __enter__(self) -> "DockerContainerWorkspace":

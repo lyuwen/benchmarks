@@ -1,0 +1,230 @@
+"""Unit tests for ``harbor-infer-harnesses`` (no Docker/LLM required)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from types import SimpleNamespace
+from typing import cast
+
+import pytest
+
+from benchmarks.harbor.run_infer_harnesses import (
+    HarborHarnessEvaluation,
+    build_harbor_harness_parser,
+)
+from benchmarks.harbor.task import HarborTaskError
+from benchmarks.harbor.tests.conftest import write_task
+from benchmarks.utils.harnesses import HarnessConfig
+from benchmarks.utils.models import EvalInstance, EvalMetadata
+from openhands.sdk import LLM
+from openhands.sdk.critic import PassCritic
+from openhands.sdk.workspace import RemoteWorkspace
+
+
+def _metadata(output_dir: Path) -> EvalMetadata:
+    return EvalMetadata(
+        llm=LLM(
+            model="gpt-4o-mini", api_key="test-key", usage_id="harbor-harness-test"
+        ),
+        dataset="unit-test",
+        dataset_split="test",
+        max_iterations=5,
+        eval_output_dir=str(output_dir),
+        critic=PassCritic(),
+        max_attempts=1,
+        max_retries=0,
+        workspace_type="docker",
+    )
+
+
+def _harness_evaluation(tmp_path: Path, tasks_path: Path) -> HarborHarnessEvaluation:
+    return HarborHarnessEvaluation(
+        metadata=_metadata(tmp_path / "run"),
+        num_workers=1,
+        tasks_path=str(tasks_path),
+        docker_image_prefix=None,
+        agent_plugin_image="openhands/agent-plugin",
+        verifier_enabled=True,
+        primary_reward_key="reward",
+        workspace_memory_limit="14g",
+        agent_timeout_override=None,
+        verifier_timeout_override=None,
+        detach_docker_logs=False,
+        harness_config=HarnessConfig(
+            name="claude-code", cache_dir=str(tmp_path / "harness-cache")
+        ),
+    )
+
+
+def _base_commit_task_toml(agent_network: str = "public") -> str:
+    return (
+        'schema_version = "1.3"\n\n'
+        "[metadata]\n"
+        'base_commit_hash = "deadbeef"\n\n'
+        "[agent]\n"
+        f'network_mode = "{agent_network}"\n\n'
+        "[environment]\n"
+        'docker_image = "img"\n'
+    )
+
+
+def test_harness_preflight_accepts_public_task_with_base_commit(
+    tmp_path: Path,
+) -> None:
+    dataset = tmp_path / "dataset"
+    write_task(dataset, "task-a", task_toml=_base_commit_task_toml())
+    evaluator = _harness_evaluation(tmp_path, dataset)
+    evaluator.prepare_instances()
+    evaluator._validate_task_capabilities()
+
+
+def test_harness_preflight_rejects_no_network_agent(tmp_path: Path) -> None:
+    dataset = tmp_path / "dataset"
+    write_task(
+        dataset, "offline", task_toml=_base_commit_task_toml(agent_network="no-network")
+    )
+    evaluator = _harness_evaluation(tmp_path, dataset)
+    evaluator.prepare_instances()
+    with pytest.raises(HarborTaskError, match="public agent networking"):
+        evaluator._validate_task_capabilities()
+
+
+def test_harness_preflight_rejects_missing_base_commit(tmp_path: Path) -> None:
+    dataset = tmp_path / "dataset"
+    write_task(dataset, "no-repo")
+    evaluator = _harness_evaluation(tmp_path, dataset)
+    evaluator.prepare_instances()
+    with pytest.raises(HarborTaskError, match="base_commit_hash"):
+        evaluator._validate_task_capabilities()
+
+
+def _phase_inputs(tmp_path: Path, task_toml: str):
+    dataset = tmp_path / "dataset"
+    write_task(dataset, "task-a", task_toml=task_toml)
+    evaluator = _harness_evaluation(tmp_path, dataset)
+    evaluator.prepare_instances()
+    task = evaluator._task_set.tasks[0]  # type: ignore[union-attr]
+    instance = EvalInstance(id=task.id, data=task.to_instance_data())
+    evaluator._trial_settings[instance.id] = {
+        "workdir": "/app",
+        "image": "task-image:tag",
+    }
+    workspace = SimpleNamespace(container_id="container-1", working_dir="/app")
+    return evaluator, task, instance, workspace
+
+
+def _fake_result(*, run: dict, warnings: list[str] | None = None):
+    history = {
+        "messages": [{"role": "user", "content": "hi"}],
+        "trajectories": [{"trajectory_id": "t1"}],
+        "tools": [{"type": "function", "function": {"name": "bash"}}],
+        "run": run,
+        "harness": "claude-code",
+        "harness_version": "2.1.331",
+        "harness_install_version": "2.1.331",
+        "harness_model": "claude-x",
+        "upstream_model": "claude-x",
+        "stats": {"requests": 3},
+        "rollout_export": "rollout/task-a.attempt1.json",
+    }
+    return SimpleNamespace(
+        history=history,
+        warnings=warnings or [],
+        history_path="attempts/task-a.attempt1.history.json.gz",
+        streamlined_history_path=None,
+        metrics=None,
+        git_patch="diff --git a/x b/x\n",
+    )
+
+
+def test_harness_agent_phase_maps_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import benchmarks.harbor.run_infer_harnesses as module
+
+    evaluator, task, instance, workspace = _phase_inputs(
+        tmp_path, _base_commit_task_toml()
+    )
+    monkeypatch.setattr(
+        module,
+        "run_harness_instance",
+        lambda *a, **k: _fake_result(
+            run={"exit_code": 0, "timed_out": False, "duration_seconds": 4.5}
+        ),
+    )
+    monkeypatch.setattr(
+        module.DockerContainerWorkspace,
+        "attach",
+        staticmethod(lambda **kwargs: SimpleNamespace(host_alias="172.17.0.1")),
+    )
+
+    phase = evaluator._run_agent_phase(
+        task, cast(RemoteWorkspace, workspace), instance, "/tmp/trial"
+    )
+    assert phase.status == "completed"
+    assert phase.error is None
+    assert phase.duration_sec == 4.5
+    assert phase.messages and phase.trajectories and phase.tools
+    assert phase.history_extra["git_patch"].startswith("diff --git")
+    assert phase.history_extra["harness"]["version"] == "2.1.331"
+    assert phase.history_extra["harness"]["stats"] == {"requests": 3}
+
+
+def test_harness_agent_phase_maps_timeout_and_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import benchmarks.harbor.run_infer_harnesses as module
+
+    evaluator, task, instance, workspace = _phase_inputs(
+        tmp_path, _base_commit_task_toml()
+    )
+    monkeypatch.setattr(
+        module.DockerContainerWorkspace,
+        "attach",
+        staticmethod(lambda **kwargs: SimpleNamespace(host_alias="172.17.0.1")),
+    )
+
+    monkeypatch.setattr(
+        module,
+        "run_harness_instance",
+        lambda *a, **k: _fake_result(
+            run={"exit_code": 0, "timed_out": True, "duration_seconds": 60.0},
+            warnings=["harness timed out after 60s"],
+        ),
+    )
+    timeout_phase = evaluator._run_agent_phase(
+        task, cast(RemoteWorkspace, workspace), instance, "/tmp/trial"
+    )
+    assert timeout_phase.status == "timeout"
+    assert "timed out" in (timeout_phase.error or "")
+
+    monkeypatch.setattr(
+        module,
+        "run_harness_instance",
+        lambda *a, **k: _fake_result(
+            run={"exit_code": 2, "timed_out": False, "duration_seconds": 1.0}
+        ),
+    )
+    error_phase = evaluator._run_agent_phase(
+        task, cast(RemoteWorkspace, workspace), instance, "/tmp/trial"
+    )
+    assert error_phase.status == "error"
+    assert "code 2" in (error_phase.error or "")
+
+
+def test_harness_parser_has_harness_args() -> None:
+    parser = build_harbor_harness_parser()
+    args = parser.parse_args(
+        [
+            "cfg.json",
+            "--tasks-path",
+            "/tmp/tasks",
+            "--harness",
+            "deepseek-harness",
+            "--n-limit",
+            "1",
+        ]
+    )
+    assert args.harness == "deepseek-harness"
+    assert args.tasks_path == "/tmp/tasks"
+    assert args.workspace == "docker"

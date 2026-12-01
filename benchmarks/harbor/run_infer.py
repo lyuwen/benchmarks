@@ -26,7 +26,7 @@ import socket
 import subprocess
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from ipaddress import IPv4Network
 from pathlib import Path
@@ -123,6 +123,22 @@ _HISTORY_JSON = "history.json"
 _AGENT_STOP_TIMEOUT_SEC = 60.0
 
 
+@dataclass
+class AgentPhase:
+    """Normalized result of one agent phase (OpenHands, harness or mini)."""
+
+    status: str
+    error: str | None
+    duration_sec: float
+    messages: list[dict[str, Any]] = field(default_factory=list)
+    trajectories: list[dict[str, Any]] = field(default_factory=list)
+    tools: list[dict[str, Any]] = field(default_factory=list)
+    events: list[Any] = field(default_factory=list)
+    metrics: Any = None
+    timeout_sec: float | None = None
+    history_extra: dict[str, Any] = field(default_factory=dict)
+
+
 # ---------------------------------------------------------------------------
 # Image resolution
 # ---------------------------------------------------------------------------
@@ -135,6 +151,22 @@ class ResolvedTaskImage:
     reference: str
     digest: str | None
     built: bool
+
+
+def task_base_commit(task: HarborTask) -> str | None:
+    """Baseline commit declared by the task's ``[metadata]``, if any.
+
+    Harbor does not require a repository baseline, but SWE-style harness and
+    mini-swe-agent rollouts need one to reset the checkout and extract a patch.
+    DeepSWE declares ``base_commit_hash``; ``base_commit`` is accepted as a
+    generic alias for other task families.
+    """
+    metadata = task.config.metadata or {}
+    for key in ("base_commit_hash", "base_commit"):
+        value = metadata.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
 
 
 def _sanitize_built_image_name(task_id: str, fingerprint: str) -> str:
@@ -513,21 +545,21 @@ class HarborEvaluation(Evaluation):
             # A run may mix modes; each trial records its own effective policy.
             self.metadata.network_mode = "mixed"
             self.metadata.network_policy_digest = None
-        self.metadata.details = {
-            "harbor": {
-                "reference_version": HARBOR_REFERENCE_VERSION,
-                "reference_commit": HARBOR_REFERENCE_COMMIT,
-                "tasks_path": str(self._task_set.tasks_path),
-                "dataset_revision": self._task_set.dataset_revision,
-                "task_count": len(self._task_set.tasks),
-                "manifest_file": manifest_file.name,
-                "manifest_hash": self._task_set.manifest_hash,
-                "run_settings_hash": run_settings_hash,
-                "run_settings": run_settings,
-                "network_modes": network_modes,
-                "network_policy_modes": effective_policy_modes,
-            }
+        details = dict(self.metadata.details or {})
+        details["harbor"] = {
+            "reference_version": HARBOR_REFERENCE_VERSION,
+            "reference_commit": HARBOR_REFERENCE_COMMIT,
+            "tasks_path": str(self._task_set.tasks_path),
+            "dataset_revision": self._task_set.dataset_revision,
+            "task_count": len(self._task_set.tasks),
+            "manifest_file": manifest_file.name,
+            "manifest_hash": self._task_set.manifest_hash,
+            "run_settings_hash": run_settings_hash,
+            "run_settings": run_settings,
+            "network_modes": network_modes,
+            "network_policy_modes": effective_policy_modes,
         }
+        self.metadata.details = details
         metadata_file = output_dir / "metadata.json"
         metadata_file.write_text(
             self.metadata.model_dump_json(indent=2), encoding="utf-8"
@@ -681,6 +713,140 @@ class HarborEvaluation(Evaluation):
         assert isinstance(workspace, HarborDockerWorkspace)
 
         instruction = task.instruction
+        phase = self._run_agent_phase(task, workspace, instance, trial_dir)
+        events = phase.events
+        messages = phase.messages
+        trajectories = phase.trajectories
+        tools_list = phase.tools
+        metrics = phase.metrics
+
+        # Harbor order: collect hooks -> artifacts -> (stop agent) -> verifier.
+        collect_hooks = run_collect_hooks(
+            workspace,
+            task,
+            trial_dir=trial_dir,
+            run_dir=self.metadata.eval_output_dir,
+        )
+        artifacts = collect_artifacts(
+            workspace,
+            task,
+            trial_dir=trial_dir,
+            run_dir=self.metadata.eval_output_dir,
+        )
+        verifier_mode = resolve_verifier_mode(task.config)
+        if verifier_mode == VERIFIER_MODE_SEPARATE:
+            # The separate verifier must not reuse or depend on the agent
+            # container; archive the conversation and stop it first.
+            self._capture_conversation_archive(workspace, instance)
+            workspace.cleanup()
+            verifier = run_separate_verifier(
+                task,
+                trial_dir=trial_dir,
+                run_dir=self.metadata.eval_output_dir,
+                agent_image=str(settings.get("image") or ""),
+                docker_image_prefix=self.docker_image_prefix,
+                primary_reward_key=self.primary_reward_key,
+                timeout_override=self.verifier_timeout_override,
+                enabled=self.verifier_enabled,
+                artifacts=artifacts,
+            )
+        else:
+            verifier = run_shared_verifier(
+                workspace,
+                task,
+                trial_dir=trial_dir,
+                run_dir=self.metadata.eval_output_dir,
+                primary_reward_key=self.primary_reward_key,
+                timeout_override=self.verifier_timeout_override,
+                enabled=self.verifier_enabled,
+            )
+        apply_pre_verifier_failure(verifier, collect_hooks)
+
+        test_result = {
+            "verifier": verifier,
+            "agent": {
+                "status": phase.status,
+                "error": phase.error,
+                "duration_sec": round(phase.duration_sec, 3),
+                "timeout_sec": phase.timeout_sec,
+            },
+            "collect": collect_hooks,
+            "artifacts": artifacts,
+            "trial": {
+                "instance_id": instance.id,
+                "attempt": self.current_attempt,
+                "trial_dir": _relative_to_run_dir(
+                    trial_dir, self.metadata.eval_output_dir
+                ),
+                "image": settings.get("image"),
+                "image_digest": settings.get("image_digest"),
+                "image_built": settings.get("image_built"),
+                "workdir": settings.get("workdir"),
+                "verifier_mode": verifier_mode,
+                "network_mode": settings.get("network_mode"),
+                "network_policy_mode": settings.get("network_policy_mode"),
+                "network_policy_digest": settings.get("network_policy_digest"),
+                "effective_settings": settings,
+            },
+            "task": {
+                "task_id": task.id,
+                "relative_path": task.relative_path,
+                "schema_version": task.config.schema_version,
+                "fingerprint": task.fingerprint,
+                "verifier_enabled": self.verifier_enabled,
+                "primary_reward_key": self.primary_reward_key,
+            },
+        }
+
+        history_dump = {
+            "instance_id": instance.id,
+            "messages": messages,
+            "model": self.metadata.llm.model,
+            "tools": tools_list,
+            "temperature": self.metadata.llm.temperature,
+            "top_p": self.metadata.llm.top_p,
+            "test_result": test_result,
+            "trajectories": trajectories,
+        }
+        history_dump.update(phase.history_extra)
+        pruning = pruning_metadata(resolve_pruning_config(events))
+        if pruning is not None:
+            history_dump["pruning"] = pruning
+        _write_history(trial_dir, history_dump)
+
+        logger.info(
+            "Trial %s finished: agent=%s verifier=%s reward=%s",
+            instance.id,
+            phase.status,
+            verifier.get("status"),
+            verifier.get("reward"),
+        )
+        return EvalOutput(
+            instance_id=instance.id,
+            attempt=self.current_attempt,
+            test_result=test_result,
+            instruction=instruction,
+            error=None,
+            history=events,
+            metrics=metrics,
+            instance=instance.data,
+        )
+
+    def _run_agent_phase(
+        self,
+        task: HarborTask,
+        workspace: RemoteWorkspace,
+        instance: EvalInstance,
+        trial_dir: str,
+    ) -> AgentPhase:
+        """Run the default OpenHands agent for one trial.
+
+        Subclasses replace this with another agent loop (blackbox harness or
+        mini-swe-agent) while reusing the Harbor collect/artifact/verifier and
+        record-writing pipeline in :meth:`evaluate_instance`.
+        """
+        del trial_dir  # OpenHands needs no trial-scoped state here
+        instruction = task.instruction
         agent_started = time.monotonic()
         agent_status = AGENT_STATUS_COMPLETED
         agent_error: str | None = None
@@ -739,121 +905,21 @@ class HarborEvaluation(Evaluation):
                 _close_conversation(conversation)
             raise
 
-        agent_duration = time.monotonic() - agent_started
+        duration = time.monotonic() - agent_started
         events, messages, trajectories, tools_list, metrics = _export_trajectory(
             conversation
         )
-
-        # Harbor order: collect hooks -> artifacts -> (stop agent) -> verifier.
-        collect_hooks = run_collect_hooks(
-            workspace,
-            task,
-            trial_dir=trial_dir,
-            run_dir=self.metadata.eval_output_dir,
-        )
-        artifacts = collect_artifacts(
-            workspace,
-            task,
-            trial_dir=trial_dir,
-            run_dir=self.metadata.eval_output_dir,
-        )
-        verifier_mode = resolve_verifier_mode(task.config)
-        if verifier_mode == VERIFIER_MODE_SEPARATE:
-            # The separate verifier must not reuse or depend on the agent
-            # container; archive the conversation and stop it first.
-            self._capture_conversation_archive(workspace, instance)
-            workspace.cleanup()
-            verifier = run_separate_verifier(
-                task,
-                trial_dir=trial_dir,
-                run_dir=self.metadata.eval_output_dir,
-                agent_image=str(settings.get("image") or ""),
-                docker_image_prefix=self.docker_image_prefix,
-                primary_reward_key=self.primary_reward_key,
-                timeout_override=self.verifier_timeout_override,
-                enabled=self.verifier_enabled,
-                artifacts=artifacts,
-            )
-        else:
-            verifier = run_shared_verifier(
-                workspace,
-                task,
-                trial_dir=trial_dir,
-                run_dir=self.metadata.eval_output_dir,
-                primary_reward_key=self.primary_reward_key,
-                timeout_override=self.verifier_timeout_override,
-                enabled=self.verifier_enabled,
-            )
-        apply_pre_verifier_failure(verifier, collect_hooks)
-
-        test_result = {
-            "verifier": verifier,
-            "agent": {
-                "status": agent_status,
-                "error": agent_error,
-                "duration_sec": round(agent_duration, 3),
-                "timeout_sec": self._agent_timeout(task),
-            },
-            "collect": collect_hooks,
-            "artifacts": artifacts,
-            "trial": {
-                "instance_id": instance.id,
-                "attempt": self.current_attempt,
-                "trial_dir": _relative_to_run_dir(
-                    trial_dir, self.metadata.eval_output_dir
-                ),
-                "image": settings.get("image"),
-                "image_digest": settings.get("image_digest"),
-                "image_built": settings.get("image_built"),
-                "workdir": settings.get("workdir"),
-                "verifier_mode": verifier_mode,
-                "network_mode": settings.get("network_mode"),
-                "network_policy_mode": settings.get("network_policy_mode"),
-                "network_policy_digest": settings.get("network_policy_digest"),
-                "effective_settings": settings,
-            },
-            "task": {
-                "task_id": task.id,
-                "relative_path": task.relative_path,
-                "schema_version": task.config.schema_version,
-                "fingerprint": task.fingerprint,
-                "verifier_enabled": self.verifier_enabled,
-                "primary_reward_key": self.primary_reward_key,
-            },
-        }
-
-        history_dump = {
-            "instance_id": instance.id,
-            "messages": messages,
-            "model": self.metadata.llm.model,
-            "tools": tools_list,
-            "temperature": self.metadata.llm.temperature,
-            "top_p": self.metadata.llm.top_p,
-            "test_result": test_result,
-            "trajectories": trajectories,
-        }
-        pruning = pruning_metadata(resolve_pruning_config(events))
-        if pruning is not None:
-            history_dump["pruning"] = pruning
-        _write_history(trial_dir, history_dump)
-
         _close_conversation(conversation)
-        logger.info(
-            "Trial %s finished: agent=%s verifier=%s reward=%s",
-            instance.id,
-            agent_status,
-            verifier.get("status"),
-            verifier.get("reward"),
-        )
-        return EvalOutput(
-            instance_id=instance.id,
-            attempt=self.current_attempt,
-            test_result=test_result,
-            instruction=instruction,
-            error=None,
-            history=events,
+        return AgentPhase(
+            status=agent_status,
+            error=agent_error,
+            duration_sec=duration,
+            messages=messages,
+            trajectories=trajectories,
+            tools=tools_list,
+            events=events,
             metrics=metrics,
-            instance=instance.data,
+            timeout_sec=self._agent_timeout(task),
         )
 
     def _capture_conversation_archive(

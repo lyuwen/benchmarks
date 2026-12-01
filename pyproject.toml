@@ -78,6 +78,8 @@ openagentsafety-infer = "benchmarks.openagentsafety.run_infer:main"
 swebenchmultimodal-infer = "benchmarks.swebenchmultimodal.run_infer:main"
 swebenchmultimodal-eval = "benchmarks.swebenchmultimodal.eval_infer:main"
 harbor-infer = "benchmarks.harbor.run_infer:main"
+harbor-infer-harnesses = "benchmarks.harbor.run_infer_harnesses:main"
+harbor-infer-miniswe = "benchmarks.harbor.run_infer_miniswe:main"
 harbor-eval = "benchmarks.harbor.eval_infer:main"
 
 [build-system]
