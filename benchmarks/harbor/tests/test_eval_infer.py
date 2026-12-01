@@ -181,3 +181,127 @@ def test_main_writes_summary(run_dir: Path) -> None:
 
 def test_main_missing_run_dir(tmp_path: Path) -> None:
     assert main([str(tmp_path / "nope")]) == 2
+
+
+def _unscored_record(instance_id: str, *, attempt: int = 1) -> dict:
+    return {
+        "instance_id": instance_id,
+        "attempt": attempt,
+        "test_result": {
+            "verifier": {
+                "status": "unscored",
+                "reward": None,
+                "rewards": None,
+                "exit_code": None,
+                "duration_sec": 0.0,
+            },
+            "agent": {"status": "completed", "duration_sec": 2.0},
+            "trial": {"trial_dir": f"trials/{instance_id}/attempt-{attempt}/exec"},
+            "task": {"relative_path": instance_id},
+        },
+        "error": None,
+    }
+
+
+def _write_regrade(
+    run_dir: Path,
+    instance_id: str,
+    stamp: str,
+    *,
+    status: str = "scored",
+    reward: float | int | None = 1.0,
+    include_instance_id: bool = True,
+) -> None:
+    directory = run_dir / "regrades" / f"{instance_id}-{stamp}"
+    directory.mkdir(parents=True)
+    outcome = {
+        "status": status,
+        "reward": reward,
+        "rewards": {"reward": reward} if status == "scored" else None,
+        "error": None,
+        "exit_code": 0,
+        "duration_sec": 12.3,
+        "mode": "separate",
+        "grading_id": directory.name,
+    }
+    if include_instance_id:
+        outcome["instance_id"] = instance_id
+    (directory / "regrade.json").write_text(json.dumps(outcome), encoding="utf-8")
+
+
+def test_regrades_available_but_not_applied_by_default(run_dir: Path) -> None:
+    write_jsonl(run_dir / "output.critic_attempt_1.jsonl", [_unscored_record("task-a")])
+    _write_regrade(run_dir, "task-a", "20261201T071338Z")
+
+    payload = summarize_run(run_dir)
+    assert payload["regrades_available"] == ["task-a"]
+    assert payload["regrades_applied"] == []
+    assert payload["scores"]["scored_count"] == 0
+    assert any("--include-regrades" in note for note in payload["notes"])
+
+
+def test_include_regrades_overlays_replay_outcome(run_dir: Path) -> None:
+    write_jsonl(run_dir / "output.critic_attempt_1.jsonl", [_unscored_record("task-a")])
+    _write_regrade(run_dir, "task-a", "20261201T071338Z", reward=1.0)
+
+    payload = summarize_run(run_dir, success_threshold=1.0, include_regrades=True)
+    assert payload["regrades_applied"] == ["task-a"]
+    assert payload["verifier_status_counts"]["scored"] == 1
+    assert payload["verifier_status_counts"]["unscored"] == 0
+    assert payload["scores"]["scored_count"] == 1
+    assert payload["scores"]["scored_mean"] == 1.0
+    assert payload["scores"]["success_count"] == 1
+    assert payload["scores"]["success_rate"] == pytest.approx(1 / 3)
+    instance = next(
+        item for item in payload["instances"] if item["instance_id"] == "task-a"
+    )
+    assert instance["verifier_status"] == "scored"
+    assert instance["primary_reward"] == 1.0
+    assert any("Applied 1 replay regrade" in note for note in payload["notes"])
+
+
+def test_include_regrades_does_not_mutate_persisted_records(run_dir: Path) -> None:
+    record_path = run_dir / "output.critic_attempt_1.jsonl"
+    write_jsonl(record_path, [_unscored_record("task-a")])
+    _write_regrade(run_dir, "task-a", "20261201T071338Z")
+
+    summarize_run(run_dir, include_regrades=True)
+    persisted = json.loads(record_path.read_text(encoding="utf-8"))
+    assert persisted["test_result"]["verifier"]["status"] == "unscored"
+
+
+def test_latest_regrade_wins_and_instance_inferred_from_dir(run_dir: Path) -> None:
+    write_jsonl(
+        run_dir / "output.critic_attempt_2.jsonl",
+        [_unscored_record("task-a", attempt=2)],
+    )
+    # Older failed replay, then a newer scored replay; neither embeds instance_id
+    # so selection falls back to the directory name.
+    _write_regrade(
+        run_dir,
+        "task-a",
+        "20261201T071331Z",
+        status="verifier_error",
+        reward=None,
+        include_instance_id=False,
+    )
+    _write_regrade(
+        run_dir,
+        "task-a",
+        "20261201T071338Z",
+        include_instance_id=False,
+    )
+
+    payload = summarize_run(run_dir, include_regrades=True)
+    assert payload["regrades_applied"] == ["task-a"]
+    assert payload["scores"]["scored_mean"] == 1.0
+
+
+def test_regrade_for_unknown_instance_is_ignored(run_dir: Path) -> None:
+    write_jsonl(run_dir / "output.critic_attempt_1.jsonl", [_unscored_record("task-a")])
+    _write_regrade(run_dir, "task-z", "20261201T071338Z")
+
+    payload = summarize_run(run_dir, include_regrades=True)
+    assert payload["regrades_available"] == ["task-z"]
+    assert payload["regrades_applied"] == []
+    assert payload["scores"]["scored_count"] == 0

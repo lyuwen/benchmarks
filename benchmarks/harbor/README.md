@@ -421,6 +421,37 @@ uv run pre-commit run --files benchmarks/harbor/**/*.py benchmarks/utils/fake_us
 * Secrets in `[environment].env` / `[verifier].env` are recorded by key name in
   `effective_settings`, not by value.
 
+## Replay grading
+
+A finished rollout can be re-graded without repeating the agent phase:
+
+```bash
+# separate-verifier tasks only (DeepSWE); writes
+# <run-dir>/regrades/<instance>-<stamp>/regrade.json
+uv run --frozen python scripts/regrade_harbor_trial.py <run-dir-or-parent>
+
+# report with replay outcomes overlaid (non-destructive; attempt records keep
+# their original status so resume semantics do not change)
+uv run --frozen harbor-eval <run-dir> --include-regrades
+```
+
+- The replay copies the persisted ``artifacts/`` from the trial (for DeepSWE
+  this contains ``model.patch``), rebuilds the separate verifier image, and
+  runs it with the same ``--network none`` policy as the original verifier
+  phase.
+- ``regrades/<instance>-<stamp>/regrade.json`` holds the structured outcome
+  (status/reward/rewards/logs); the latest stamp wins when an instance is
+  regraded more than once.
+- ``harbor-eval`` without ``--include-regrades`` ignores replay outcomes and
+  prints a hint when they are present; with the flag it overlays them on the
+  representative attempt for reporting only. The original attempt records are
+  never modified.
+- Shared-verifier trials cannot be replayed this way (their verifier needed the
+  agent container); the script rejects them with a clear error.
+- Set a writable ``DOCKER_CONFIG`` when the Docker CLI cannot write
+  ``~/.docker`` (buildx activity files), e.g.
+  ``DOCKER_CONFIG=$PWD/workspace/.docker``.
+
 ## Phase 2 progress
 
 Implemented: separate verifier sandboxes (prebuilt verifier image /
@@ -428,16 +459,15 @@ Implemented: separate verifier sandboxes (prebuilt verifier image /
 hooks, artifact handoff into the verifier sandbox, `no-network` verifier
 containers, `no-network` **agent** phases via the SDK egress sidecar (with a
 harness-managed model-endpoint allowlist when the LLM base URL is public),
-per-task network policy resolution/provenance, and the `schema_version` 1.3
-network-policy fields.
+per-task network policy resolution/provenance, replay grading via
+`scripts/regrade_harbor_trial.py` + `harbor-eval --include-regrades`, and the
+`schema_version` 1.3 network-policy fields.
 
 Not implemented yet: `allowlist` network policy, multi-step tasks, compose
-environments, non-root agent users, replay/regrade grading, Harbor-aware
+environments, non-root agent users, Harbor-aware
 critic/retry policies (verifier-driven retries, best-of-k, pass@k), and the
 DeepSWE dataset profile (`-1` crash sentinel, git-finalize before collect,
-pinned-Pier parity gate). The record model (`trials/...`, immutable execution
-ids, persisted artifacts) is designed so replay grading can be added without
-overwriting original records.
+pinned-Pier parity gate).
 
 ## Validation status (development checkout)
 
@@ -459,6 +489,11 @@ The following checks were run for this implementation:
   OpenHands trajectory and model-view trajectory exported, verifier reward
   `1.0`, conversation archive captured. The same fixture copied **outside any
   Git repository** scored `1.0`, confirming the runner needs no Git repo.
+* **Replay grading** — re-running only the verifier on a finished DeepSWE
+  trial (separate sandbox, persisted `model.patch`, `--network none`) scored
+  `reward = 1.0` (`f2p 20/20`, `p2p 3/3`) without repeating the agent rollout;
+  `harbor-eval --include-regrades` overlays the replay outcome while the
+  original attempt record stays `unscored`.
 * **`no-network` agent phase** — a `no-network` fixture over the SDK egress
   sidecar: agent-server commands worked through the sidecar, egress was
   blocked (`/dev/tcp` to the internet failed), and cleanup left no egress

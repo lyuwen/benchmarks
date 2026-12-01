@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -29,6 +30,9 @@ _MANIFEST_FILENAME = "harbor_tasks.json"
 _MAIN_OUTPUT = "output.jsonl"
 _ERROR_OUTPUT = "output_errors.jsonl"
 _ATTEMPT_GLOB = "output.critic_attempt_*.jsonl"
+_REGRADES_DIR = "regrades"
+_REGRADE_FILENAME = "regrade.json"
+_REGRADE_DIR_RE = re.compile(r"^(?P<instance>.+)-(?P<stamp>\d{8}T\d{6}Z)$")
 
 VERIFIER_STATUSES = (
     "scored",
@@ -111,6 +115,73 @@ def load_attempt_records(run_dir: Path) -> dict[str, list[dict[str, Any]]]:
             record.setdefault("_attempt", int(record.get("attempt") or 1))
             records.setdefault(instance_id, []).append(record)
     return records
+
+
+def load_regrade_records(run_dir: Path) -> dict[str, dict[str, Any]]:
+    """Load replay-grading outcomes written under ``<run_dir>/regrades/``.
+
+    Each ``regrades/<instance>-<stamp>/regrade.json`` is the structured verifier
+    outcome from a replay that never re-ran the agent. The latest stamp wins when
+    an instance was regraded more than once. Original attempt records are never
+    mutated; the overlay only happens for reporting.
+    """
+    regrades: dict[str, dict[str, Any]] = {}
+    base = run_dir / _REGRADES_DIR
+    if not base.is_dir():
+        return regrades
+    latest: dict[str, str] = {}
+    for path in sorted(base.glob(f"*/{_REGRADE_FILENAME}")):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        instance_id = data.get("instance_id")
+        stamp = ""
+        match = _REGRADE_DIR_RE.match(path.parent.name)
+        if match is not None:
+            stamp = match.group("stamp")
+            if not isinstance(instance_id, str):
+                instance_id = match.group("instance")
+        if not isinstance(instance_id, str) or not instance_id:
+            continue
+        if instance_id in latest and stamp <= latest[instance_id]:
+            continue
+        data = dict(data)
+        data["grading_id"] = path.parent.name
+        latest[instance_id] = stamp
+        regrades[instance_id] = data
+    return regrades
+
+
+def apply_regrades(
+    records: dict[str, list[dict[str, Any]]],
+    regrades: dict[str, dict[str, Any]],
+    primary_key: str,
+) -> list[str]:
+    """Overlay regrade outcomes onto the representative attempt for reporting."""
+    applied: list[str] = []
+    for instance_id, outcome in regrades.items():
+        attempts = records.get(instance_id)
+        if not attempts:
+            continue
+        representative = select_representative(attempts, primary_key)
+        if representative is None:
+            continue
+        replacement = dict(representative)
+        test_result = representative.get("test_result")
+        test_result = dict(test_result) if isinstance(test_result, dict) else {}
+        verifier = dict(outcome)
+        verifier["regraded"] = True
+        test_result["verifier"] = verifier
+        replacement["test_result"] = test_result
+        for index, record in enumerate(attempts):
+            if record is representative:
+                attempts[index] = replacement
+                break
+        applied.append(instance_id)
+    return sorted(applied)
 
 
 def _verifier_payload(record: dict[str, Any]) -> dict[str, Any]:
@@ -236,6 +307,7 @@ def summarize_run(
     primary_key: str = "reward",
     errors_as_zero: bool = False,
     success_threshold: float | None = None,
+    include_regrades: bool = False,
 ) -> dict[str, Any]:
     """Build the full summary payload for a completed Harbor run."""
     run_path = Path(run_dir)
@@ -243,6 +315,10 @@ def summarize_run(
         raise FileNotFoundError(f"Run directory does not exist: {run_path}")
     manifest = _load_manifest(run_path)
     records = load_attempt_records(run_path)
+    regrades = load_regrade_records(run_path)
+    regraded_instances = (
+        apply_regrades(records, regrades, primary_key) if (include_regrades) else []
+    )
 
     selected_ids: list[str] = []
     selected_paths: dict[str, str] = {}
@@ -336,6 +412,8 @@ def summarize_run(
         "dataset_revision": manifest.get("dataset_revision"),
         "manifest_hash": manifest.get("manifest_hash"),
         "task_count": selected_total,
+        "regrades_available": sorted(regrades),
+        "regrades_applied": regraded_instances,
         "recorded_count": len(recorded),
         "missing_count": len(missing),
         "attempt_records": sum(summary.attempts for summary in summaries),
@@ -389,6 +467,18 @@ def _build_notes(payload: dict[str, Any]) -> list[str]:
             f"{scores['scored_without_primary_count']} scored task(s) lack the "
             f"primary key {scores['primary_key']!r}; provide "
             "--primary-reward-key for that dataset profile."
+        )
+    available = payload.get("regrades_available") or []
+    applied = set(payload.get("regrades_applied") or [])
+    if available and not applied:
+        notes.append(
+            f"{len(available)} replay regrade record(s) found under "
+            "'regrades/'; rerun with --include-regrades to overlay them."
+        )
+    elif applied:
+        notes.append(
+            f"Applied {len(applied)} replay regrade record(s) from "
+            "'regrades/' (persisted attempt records are unchanged)."
         )
     if "errors_as_zero_mean" in scores:
         notes.append(
@@ -459,6 +549,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="Reward key used as the primary score (default: 'reward').",
     )
     parser.add_argument(
+        "--include-regrades",
+        action="store_true",
+        help=(
+            "Overlay replay-grading results from <run_dir>/regrades/*/regrade.json "
+            "onto the report (original attempt records are not modified)."
+        ),
+    )
+    parser.add_argument(
         "--errors-as-zero",
         action="store_true",
         help="Also report a mean that counts unscored/errored tasks as zero.",
@@ -489,6 +587,7 @@ def main(argv: list[str] | None = None) -> int:
             primary_key=args.primary_reward_key,
             errors_as_zero=args.errors_as_zero,
             success_threshold=args.success_threshold,
+            include_regrades=args.include_regrades,
         )
     except FileNotFoundError as exc:
         print(f"error: {exc}", file=sys.stderr)
