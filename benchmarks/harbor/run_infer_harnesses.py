@@ -17,6 +17,7 @@ Usage::
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Any
 
@@ -237,8 +238,11 @@ def main() -> None:
 
     tasks_path = Path(args.tasks_path).resolve()
     dataset_label = args.dataset or tasks_path.name
+    # All trial/verifier bind mounts are passed to Docker; a relative
+    # output dir would become an invalid named-volume source.
+    output_base = os.path.abspath(args.output_dir)
     structured_output_dir = construct_eval_output_dir(
-        base_dir=args.output_dir,
+        base_dir=output_base,
         dataset_name=dataset_label.replace("/", "__"),
         model_name=llm.model,
         max_iterations=args.max_iterations,

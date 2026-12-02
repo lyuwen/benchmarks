@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -568,3 +570,32 @@ def test_apply_pre_verifier_failure_keeps_existing_error(
     assert "verifier timed out" in outcome["error"]
     assert "boom" in outcome["error"]
     assert outcome["status"] == STATUS_VERIFIER_TIMEOUT
+
+
+def test_verifier_sandbox_resolves_relative_bind_sources(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Docker treats a relative -v source as a named volume; resolve first."""
+    import benchmarks.harbor.verifier_sandbox as vs
+
+    monkeypatch.chdir(tmp_path)
+    calls: list[list[str]] = []
+
+    def fake_run_docker(args: list[str], **_kwargs):
+        calls.append(list(args))
+        return SimpleNamespace(returncode=0, stdout="fake-container-id\n", stderr="")
+
+    monkeypatch.setattr(vs, "_run_docker", fake_run_docker)
+    monkeypatch.setattr(vs, "read_local_digest", lambda image: None)
+
+    sandbox = vs.HarborVerifierSandbox(
+        image="verifier:latest",
+        network_mode="public",
+        binds=[("relative/artifacts", "/logs/artifacts")],
+    )
+    sandbox.start()
+    run_args = next(args for args in calls if args and args[0] == "run")
+    bind = run_args[run_args.index("-v") + 1]
+    source = bind.split(":", 1)[0]
+    assert os.path.isabs(source)
+    assert Path(source) == (tmp_path / "relative" / "artifacts").resolve()

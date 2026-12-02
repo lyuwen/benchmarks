@@ -303,7 +303,9 @@ class HarborVerifierSandbox:
         if normalized_network == "no-network":
             flags += ["--network", "none"]
         for host_path, container_path in self.binds:
-            host = Path(host_path)
+            # Docker treats a relative -v source as a named volume, so resolve
+            # host paths against the process cwd before passing them through.
+            host = Path(host_path).expanduser().resolve()
             host.mkdir(parents=True, exist_ok=True)
             try:
                 os.chmod(host, 0o777)
