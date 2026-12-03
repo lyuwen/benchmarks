@@ -31,11 +31,7 @@ from openhands.sdk.context.tool_result_pruner import (
 DEFAULT_CONTEXT_BUDGET_TOKENS = 800_000
 """Fallback request budget; leaves headroom for tool schemas + completion."""
 
-DEFAULT_MAX_OBSERVATION_CHARS = 20_000
-"""Fallback per-command observation cap (about 5k tokens of tool output)."""
-
 CONTEXT_LIMIT_ENV = "HARBOR_MINI_CONTEXT_LIMIT_TOKENS"
-OBSERVATION_CHARS_ENV = "HARBOR_MINI_MAX_OUTPUT_CHARS"
 TOOL_RESULT_PRUNING_ENV = "HARBOR_MINI_TOOL_RESULT_PRUNING"
 
 TOOL_RESULT_PRUNING_NOTE = """
@@ -59,43 +55,26 @@ _TRUNCATION_TEMPLATE = (
 )
 
 
-def _env_int(name: str) -> int | None:
-    raw = os.getenv(name)
-    if not raw:
-        return None
-    try:
-        value = int(raw)
-    except ValueError:
-        return None
-    return value if value > 0 else None
-
-
 def resolve_context_budget(llm: Any = None, override: int | None = None) -> int:
     """Resolve the per-request prompt budget in tokens.
 
     Precedence: explicit override, environment variable, the LLM config's
     ``max_prompt_tokens`` (leaving headroom), then the default.
     """
-    if override is not None and override > 0:
-        return int(override)
-    env_value = _env_int(CONTEXT_LIMIT_ENV)
-    if env_value is not None:
-        return env_value
+    if override is not None:
+        return max(int(override), 0)
+    raw = os.getenv(CONTEXT_LIMIT_ENV)
+    if raw is not None and raw.strip():
+        try:
+            # Explicit 0 disables the internal request-budget fallback.
+            return max(int(raw), 0)
+        except ValueError:
+            pass
     configured = getattr(llm, "max_prompt_tokens", None) if llm is not None else None
     if isinstance(configured, int) and configured > 0:
         # Leave room for the completion and tool schema overhead.
         return max(int(configured * 0.75), 1_000)
     return DEFAULT_CONTEXT_BUDGET_TOKENS
-
-
-def resolve_max_output_chars(override: int | None = None) -> int:
-    """Resolve the per-command observation cap; 0/None disables truncation."""
-    if override is not None:
-        return int(override)
-    env_value = _env_int(OBSERVATION_CHARS_ENV)
-    if env_value is not None:
-        return env_value
-    return DEFAULT_MAX_OBSERVATION_CHARS
 
 
 def truncate_observation(text: str, max_chars: int) -> str:
@@ -196,19 +175,20 @@ def resolve_tool_result_pruning(override: bool | None = None) -> bool:
     """Whether request-time tool-result pruning is active for a mini rollout.
 
     Precedence: explicit override, ``HARBOR_MINI_TOOL_RESULT_PRUNING``. The
-    mini adapter enables pruning by default because mini has no compaction and
-    a single huge observation can otherwise exceed the provider's prompt limit.
+    mini adapter keeps pruning **off by default**, mirroring the OpenHands SDK
+    pruner (opt-in via ``OH_TOOL_RESULT_PRUNER``); Harbor enables it with
+    ``--mini-tool-result-pruning on`` or ``HARBOR_MINI_TOOL_RESULT_PRUNING=1``.
     """
     if override is not None:
         return bool(override)
     raw = os.getenv(TOOL_RESULT_PRUNING_ENV)
     if raw:
         value = raw.strip().lower()
-        if value in _FALSEY:
-            return False
         if value in _TRUTHY:
             return True
-    return True
+        if value in _FALSEY:
+            return False
+    return False
 
 
 def is_tool_result_message(message: dict[str, Any]) -> bool:

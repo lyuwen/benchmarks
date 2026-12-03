@@ -6,11 +6,9 @@ from types import SimpleNamespace
 
 from benchmarks.utils.miniswe.context import (
     DEFAULT_CONTEXT_BUDGET_TOKENS,
-    DEFAULT_MAX_OBSERVATION_CHARS,
     BudgetedMiniModel,
     estimate_prompt_tokens,
     resolve_context_budget,
-    resolve_max_output_chars,
     trim_messages,
     truncate_observation,
 )
@@ -96,18 +94,13 @@ def test_resolve_context_budget_precedence(monkeypatch) -> None:
     monkeypatch.delenv("HARBOR_MINI_CONTEXT_LIMIT_TOKENS", raising=False)
     assert resolve_context_budget(None, None) == DEFAULT_CONTEXT_BUDGET_TOKENS
     assert resolve_context_budget(None, 12_345) == 12_345
+    monkeypatch.setenv("HARBOR_MINI_CONTEXT_LIMIT_TOKENS", "0")
+    assert resolve_context_budget(None, None) == 0  # explicit 0 disables
+    monkeypatch.delenv("HARBOR_MINI_CONTEXT_LIMIT_TOKENS")
     llm = SimpleNamespace(max_prompt_tokens=1_000_000)
     assert resolve_context_budget(llm, None) == 750_000
     monkeypatch.setenv("HARBOR_MINI_CONTEXT_LIMIT_TOKENS", "4321")
     assert resolve_context_budget(None, None) == 4321
-
-
-def test_resolve_max_output_chars(monkeypatch) -> None:
-    monkeypatch.delenv("HARBOR_MINI_MAX_OUTPUT_CHARS", raising=False)
-    assert resolve_max_output_chars(None) == DEFAULT_MAX_OBSERVATION_CHARS
-    assert resolve_max_output_chars(0) == 0
-    monkeypatch.setenv("HARBOR_MINI_MAX_OUTPUT_CHARS", "777")
-    assert resolve_max_output_chars(None) == 777
 
 
 def _prune_config():
@@ -177,9 +170,9 @@ def test_resolve_tool_result_pruning(monkeypatch) -> None:
     from benchmarks.utils.miniswe.context import resolve_tool_result_pruning
 
     monkeypatch.delenv("HARBOR_MINI_TOOL_RESULT_PRUNING", raising=False)
-    assert resolve_tool_result_pruning() is True
-    assert resolve_tool_result_pruning(False) is False
-    monkeypatch.setenv("HARBOR_MINI_TOOL_RESULT_PRUNING", "off")
-    assert resolve_tool_result_pruning() is False
+    assert resolve_tool_result_pruning() is False  # opt-in, like OH pruner
+    assert resolve_tool_result_pruning(True) is True
     monkeypatch.setenv("HARBOR_MINI_TOOL_RESULT_PRUNING", "on")
     assert resolve_tool_result_pruning() is True
+    monkeypatch.setenv("HARBOR_MINI_TOOL_RESULT_PRUNING", "off")
+    assert resolve_tool_result_pruning() is False

@@ -30,11 +30,9 @@ from benchmarks.utils.miniswe.cli import (
 )
 from benchmarks.utils.miniswe.context import (
     DEFAULT_CONTEXT_BUDGET_TOKENS,
-    DEFAULT_MAX_OBSERVATION_CHARS,
     BudgetedMiniModel,
     estimate_prompt_tokens,
     resolve_context_budget,
-    resolve_max_output_chars,
     trim_messages,
     truncate_observation,
 )
@@ -83,10 +81,8 @@ __all__ = [
     "BudgetedMiniModel",
     "DEFAULT_CONTEXT_BUDGET_TOKENS",
     "DEFAULT_ENV",
-    "DEFAULT_MAX_OBSERVATION_CHARS",
     "estimate_prompt_tokens",
     "resolve_context_budget",
-    "resolve_max_output_chars",
     "trim_messages",
     "truncate_observation",
     "INSTALL_HINT",

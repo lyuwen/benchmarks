@@ -41,8 +41,6 @@ from benchmarks.utils.evaluation_utils import (
     get_default_on_result_writer,
 )
 from benchmarks.utils.miniswe import (
-    DEFAULT_CONTEXT_BUDGET_TOKENS,
-    DEFAULT_MAX_OBSERVATION_CHARS,
     MiniRolloutSettings,
     add_mini_common_args,
     mini_progress_console,
@@ -50,7 +48,6 @@ from benchmarks.utils.miniswe import (
     require_miniswe,
     resolve_bash_env_file,
     resolve_context_budget,
-    resolve_max_output_chars,
     run_mini_rollout,
     validate_mini_args,
 )
@@ -95,29 +92,12 @@ class HarborMiniEvaluation(HarborEvaluation):
             "only, 'none' disables progress output"
         ),
     )
-    mini_max_output_chars: int | None = Field(
-        default=None,
-        description=(
-            "Cap each command observation (head+tail kept). None uses "
-            f"{DEFAULT_MAX_OBSERVATION_CHARS} (env "
-            "HARBOR_MINI_MAX_OUTPUT_CHARS); 0 disables."
-        ),
-    )
     mini_tool_result_pruning: bool | None = Field(
         default=None,
         description=(
             "Deterministic request-time tool-result pruning (OpenHands pruner "
-            "shape: head + marker + tail, OH_TOOL_RESULT_PRUNER_* budgets). None "
-            "uses the adapter default (enabled); the transcript keeps raw_output."
-        ),
-    )
-    mini_context_limit_tokens: int | None = Field(
-        default=None,
-        description=(
-            "Per-request prompt budget for mini rollouts. Older message contents "
-            "are trimmed so the provider's max_prompt_tokens limit is not "
-            f"exceeded. None uses {DEFAULT_CONTEXT_BUDGET_TOKENS} (env "
-            "HARBOR_MINI_CONTEXT_LIMIT_TOKENS) or the LLM's max_prompt_tokens."
+            "shape: head + marker + tail, OH_TOOL_RESULT_PRUNER_* budgets). "
+            "Default: off (opt-in); the transcript keeps raw_output."
         ),
     )
 
@@ -188,10 +168,7 @@ class HarborMiniEvaluation(HarborEvaluation):
             timeout_seconds=int(timeout) if timeout else None,
             command_timeout=self.mini_command_timeout,
             bash_env_file=resolve_bash_env_file(self.mini_bash_env_file),
-            max_output_chars=resolve_max_output_chars(self.mini_max_output_chars),
-            context_budget_tokens=resolve_context_budget(
-                self.metadata.llm, self.mini_context_limit_tokens
-            ),
+            context_budget_tokens=resolve_context_budget(self.metadata.llm),
             tool_result_pruning=self.mini_tool_result_pruning,
             trace_path=trace_path,
             progress_path=mini_progress_path(
@@ -265,34 +242,14 @@ def build_harbor_mini_parser():
     add_mini_common_args(parser)
     group = parser.add_argument_group("mini context")
     group.add_argument(
-        "--mini-max-output-chars",
-        type=int,
-        default=None,
-        help=(
-            "Cap each command observation (head+tail kept); 0 disables "
-            f"(default: {DEFAULT_MAX_OBSERVATION_CHARS} or env "
-            "HARBOR_MINI_MAX_OUTPUT_CHARS)"
-        ),
-    )
-    group.add_argument(
         "--mini-tool-result-pruning",
         choices=["auto", "on", "off"],
         default="auto",
         help=(
             "Deterministic request-time tool-result pruning (head + marker + tail, "
-            "OH_TOOL_RESULT_PRUNER_* budgets). 'auto' uses the adapter default "
-            "(enabled); the stored transcript keeps full raw_output."
-        ),
-    )
-    group.add_argument(
-        "--mini-context-limit-tokens",
-        type=int,
-        default=None,
-        help=(
-            "Per-request prompt-token budget; older message content is trimmed "
-            f"(default: {DEFAULT_CONTEXT_BUDGET_TOKENS}, env "
-            "HARBOR_MINI_CONTEXT_LIMIT_TOKENS, or 75% of the LLM's "
-            "max_prompt_tokens)"
+            "OH_TOOL_RESULT_PRUNER_* budgets). Default: off (opt-in); enable with "
+            "'on' or HARBOR_MINI_TOOL_RESULT_PRUNING=1. The stored transcript "
+            "keeps full raw_output."
         ),
     )
     return parser
@@ -366,8 +323,6 @@ def main() -> None:
         mini_command_timeout=args.mini_command_timeout,
         mini_bash_env_file=resolve_bash_env_file(args.mini_bash_env_file),
         mini_progress=args.mini_progress,
-        mini_max_output_chars=args.mini_max_output_chars,
-        mini_context_limit_tokens=args.mini_context_limit_tokens,
         mini_tool_result_pruning=(
             None
             if args.mini_tool_result_pruning == "auto"

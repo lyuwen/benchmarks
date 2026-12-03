@@ -338,27 +338,25 @@ the checkout is reset before the rollout and committed afterwards so Harbor
 collect hooks (e.g. DeepSWE's `git diff <base> HEAD`) see the agent's work.
 
 mini resends the full transcript on every model call and has no compaction of
-its own, so long rollouts can exceed the provider's prompt-token limit. The
-Harbor mini adapter guards against that by default:
+its own, so long rollouts can exceed the provider's prompt-token limit. Two
+controls are available:
 
-- each command observation is capped (`--mini-max-output-chars`, default 20000
-  chars, env `HARBOR_MINI_MAX_OUTPUT_CHARS`);
-- oversized requests are trimmed to a prompt budget
-  (`--mini-context-limit-tokens`, default 800000 tokens, env
-  `HARBOR_MINI_CONTEXT_LIMIT_TOKENS`, otherwise 75% of the LLM config's
-  `max_prompt_tokens`). Older message contents are replaced with a placeholder
-  while roles/tool-call structure and the latest turns are preserved; the
-  exported history keeps the full transcript;
-- oversized tool results are pruned on the model request before that fallback,
-  mirroring the OpenHands SDK tool-result pruner: a middle span is replaced by
+- **Tool-result pruning is opt-in, like the OpenHands SDK pruner.** When
+  enabled, an oversized tool result is replaced on the model request by
   `<head>[..., tool result middle pruned ...]<tail>` using the same
   `OH_TOOL_RESULT_PRUNER_THRESHOLD_CHARS` / `_HEAD_CHARS` / `_TAIL_CHARS`
   budgets. Only the request payload changes — the stored transcript and mini's
   `extra.raw_output` keep the full command output for history and debugging —
-  and the system prompt notes that pruned spans are expected. Default: on;
-  `--mini-tool-result-pruning auto|on|off` (env
-  `HARBOR_MINI_TOOL_RESULT_PRUNING`) controls it, and the effective policy is
-  recorded in each trial's `miniswe.tool_result_pruning` history field.
+  and the system prompt notes that pruned spans are expected. Enable with
+  `--mini-tool-result-pruning on` or `HARBOR_MINI_TOOL_RESULT_PRUNING=1`; the
+  effective policy is recorded in each trial's
+  `miniswe.tool_result_pruning` history field.
+- **Internal request-budget fallback** (no CLI flag): if a request still
+  exceeds the budget, older message contents are replaced with a placeholder
+  while roles/tool-call structure and the latest turns are preserved; the
+  exported history keeps the full transcript. Default 800000 tokens or 75% of
+  the LLM config's `max_prompt_tokens`; `HARBOR_MINI_CONTEXT_LIMIT_TOKENS`
+  overrides it and an explicit `0` disables the fallback.
 
 ## `harbor-eval` methodology
 

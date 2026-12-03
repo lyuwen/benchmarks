@@ -77,13 +77,6 @@ class MiniRolloutSettings(BaseModel):
             "(used by SWE-bench images to activate the testbed conda env)"
         ),
     )
-    max_output_chars: int = Field(
-        default=0,
-        description=(
-            "Cap each command observation (head+tail kept); 0 disables. Prevents "
-            "one huge command output from exhausting the model context."
-        ),
-    )
     context_budget_tokens: int | None = Field(
         default=None,
         description=(
@@ -198,7 +191,6 @@ def run_mini_rollout(
         env=settings.env,
         bash_env_file=settings.bash_env_file,
         deadline=deadline,
-        max_output_chars=settings.max_output_chars,
     )
 
     if model is None:
