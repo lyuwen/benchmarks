@@ -91,6 +91,15 @@ class MiniRolloutSettings(BaseModel):
             "provider's max_prompt_tokens limit is not exceeded; None disables."
         ),
     )
+    tool_result_pruning: bool | None = Field(
+        default=None,
+        description=(
+            "Apply deterministic request-time tool-result pruning (same head / "
+            "marker / tail shape and OH_TOOL_RESULT_PRUNER_* budgets as the "
+            "OpenHands SDK). None resolves the adapter default (enabled); the "
+            "stored transcript keeps raw_output."
+        ),
+    )
     trace_path: str | None = Field(
         default=None, description="Path of the redacted native mini trace"
     )
@@ -131,6 +140,14 @@ class MiniRolloutResult(BaseModel):
     cost: float = 0.0
     duration_seconds: float = 0.0
     trace_path: str | None = None
+    tool_result_pruning: dict[str, Any] | None = Field(
+        default=None,
+        description=(
+            "Pruning policy applied to model requests for this rollout "
+            "({'enabled': True, 'threshold_chars': ..., ...}); the stored "
+            "transcript keeps full raw_output."
+        ),
+    )
 
 
 def run_mini_rollout(
@@ -197,10 +214,21 @@ def run_mini_rollout(
             )
         )
 
-    if settings.context_budget_tokens:
-        from benchmarks.utils.miniswe.context import BudgetedMiniModel
+    from benchmarks.utils.miniswe.context import (
+        TOOL_RESULT_PRUNING_NOTE,
+        BudgetedMiniModel,
+        resolve_tool_result_pruning,
+        tool_result_prune_config,
+    )
 
-        model = BudgetedMiniModel(model, settings.context_budget_tokens)
+    pruning_enabled = resolve_tool_result_pruning(settings.tool_result_pruning)
+    prune_config = tool_result_prune_config() if pruning_enabled else None
+    if prune_config is not None or settings.context_budget_tokens:
+        model = BudgetedMiniModel(
+            model,
+            settings.context_budget_tokens,
+            prune_config,
+        )
 
     progress = MiniProgress(
         path=settings.progress_path,
@@ -210,10 +238,13 @@ def run_mini_rollout(
     env = LoggingEnvironment(env, progress)
     model = LoggingModel(model, progress)
 
+    system_template = SYSTEM_TEMPLATE + (
+        TOOL_RESULT_PRUNING_NOTE if prune_config is not None else ""
+    )
     agent = DefaultAgent(
         model=model,
         env=env,
-        system_template=SYSTEM_TEMPLATE,
+        system_template=system_template,
         instance_template="{{task}}",
         step_limit=settings.step_limit,
         cost_limit=settings.cost_limit,
@@ -265,6 +296,16 @@ def run_mini_rollout(
             cost=agent.cost,
             duration_seconds=duration,
             trace_path=settings.trace_path,
+            tool_result_pruning=(
+                {
+                    "enabled": True,
+                    "threshold_chars": prune_config.threshold_chars,
+                    "head_chars": prune_config.head_chars,
+                    "tail_chars": prune_config.tail_chars,
+                }
+                if prune_config is not None
+                else {"enabled": False}
+            ),
         )
         _write_trace(
             path=settings.trace_path,

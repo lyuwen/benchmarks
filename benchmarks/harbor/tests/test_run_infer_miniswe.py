@@ -61,6 +61,7 @@ def _rollout(status: str = "Submitted", *, submission: str = "diff --git a b"):
         cost=0.0,
         duration_seconds=1.5,
         trace_path="traces/x.json",
+        tool_result_pruning={"enabled": False},
     )
 
 

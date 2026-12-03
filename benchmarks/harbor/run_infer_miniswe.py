@@ -103,6 +103,14 @@ class HarborMiniEvaluation(HarborEvaluation):
             "HARBOR_MINI_MAX_OUTPUT_CHARS); 0 disables."
         ),
     )
+    mini_tool_result_pruning: bool | None = Field(
+        default=None,
+        description=(
+            "Deterministic request-time tool-result pruning (OpenHands pruner "
+            "shape: head + marker + tail, OH_TOOL_RESULT_PRUNER_* budgets). None "
+            "uses the adapter default (enabled); the transcript keeps raw_output."
+        ),
+    )
     mini_context_limit_tokens: int | None = Field(
         default=None,
         description=(
@@ -184,6 +192,7 @@ class HarborMiniEvaluation(HarborEvaluation):
             context_budget_tokens=resolve_context_budget(
                 self.metadata.llm, self.mini_context_limit_tokens
             ),
+            tool_result_pruning=self.mini_tool_result_pruning,
             trace_path=trace_path,
             progress_path=mini_progress_path(
                 self.mini_progress, self.metadata.eval_output_dir, instance.id
@@ -225,6 +234,7 @@ class HarborMiniEvaluation(HarborEvaluation):
                 if hasattr(rollout.model, "model_dump")
                 else {},
                 "trace_path": rollout.trace_path,
+                "tool_result_pruning": rollout.tool_result_pruning,
                 "submission_bytes": len(rollout.submission),
             },
             "git_patch": rollout.submission,
@@ -262,6 +272,16 @@ def build_harbor_mini_parser():
             "Cap each command observation (head+tail kept); 0 disables "
             f"(default: {DEFAULT_MAX_OBSERVATION_CHARS} or env "
             "HARBOR_MINI_MAX_OUTPUT_CHARS)"
+        ),
+    )
+    group.add_argument(
+        "--mini-tool-result-pruning",
+        choices=["auto", "on", "off"],
+        default="auto",
+        help=(
+            "Deterministic request-time tool-result pruning (head + marker + tail, "
+            "OH_TOOL_RESULT_PRUNER_* budgets). 'auto' uses the adapter default "
+            "(enabled); the stored transcript keeps full raw_output."
         ),
     )
     group.add_argument(
@@ -348,6 +368,11 @@ def main() -> None:
         mini_progress=args.mini_progress,
         mini_max_output_chars=args.mini_max_output_chars,
         mini_context_limit_tokens=args.mini_context_limit_tokens,
+        mini_tool_result_pruning=(
+            None
+            if args.mini_tool_result_pruning == "auto"
+            else args.mini_tool_result_pruning == "on"
+        ),
     )
     evaluator.run(on_result=get_default_on_result_writer(evaluator.output_path))
     logger.info("Harbor mini-swe-agent evaluation completed!")

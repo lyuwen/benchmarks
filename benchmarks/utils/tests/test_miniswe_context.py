@@ -108,3 +108,78 @@ def test_resolve_max_output_chars(monkeypatch) -> None:
     assert resolve_max_output_chars(0) == 0
     monkeypatch.setenv("HARBOR_MINI_MAX_OUTPUT_CHARS", "777")
     assert resolve_max_output_chars(None) == 777
+
+
+def _prune_config():
+    from openhands.sdk.context.tool_result_pruner import ToolResultPruneConfig
+
+    return ToolResultPruneConfig(threshold_chars=120, head_chars=40, tail_chars=20)
+
+
+def test_prune_tool_results_keeps_raw_output_and_call_id() -> None:
+    raw = "x" * 5_000
+    message = {
+        "type": "function_call_output",
+        "call_id": "call-1",
+        "output": raw,
+        "extra": {"raw_output": raw, "returncode": 0},
+    }
+    from benchmarks.utils.miniswe.context import prune_tool_results
+
+    original = dict(message)
+    pruned = prune_tool_results([message], _prune_config())
+
+    assert pruned[0]["call_id"] == "call-1"
+    assert "tool result middle pruned" in pruned[0]["output"]
+    assert len(pruned[0]["output"]) <= 120
+    # The full command output is still available for history/debugging.
+    assert pruned[0]["extra"]["raw_output"] == raw
+    assert message == original  # input transcript untouched
+    # Deterministic and idempotent.
+    again = prune_tool_results(pruned, _prune_config())
+    assert again == pruned
+
+
+def test_prune_tool_results_leaves_assistant_and_small_results() -> None:
+    from benchmarks.utils.miniswe.context import prune_tool_results
+
+    messages = [
+        {"role": "assistant", "content": "y" * 5_000},
+        {"role": "tool", "content": "short output"},
+        {"type": "function_call_output", "call_id": "c", "output": "tiny"},
+    ]
+    assert prune_tool_results(messages, _prune_config()) == messages
+
+
+def test_budgeted_model_prunes_tool_results_before_trimming() -> None:
+    raw = "z" * 5_000
+    messages = [
+        {"role": "user", "content": "task"},
+        {
+            "type": "function_call_output",
+            "call_id": "c",
+            "output": raw,
+            "extra": {"raw_output": raw},
+        },
+        {"role": "assistant", "content": "recent"},
+    ]
+    inner = _FakeModel()
+    model = BudgetedMiniModel(inner, budget_tokens=None, prune_config=_prune_config())
+    model.query(messages)
+    sent = inner.seen[0]
+    assert "tool result middle pruned" in sent[1]["output"]
+    assert sent[1]["extra"]["raw_output"] == raw
+    assert sent[0] == messages[0]
+    assert sent[-1] == messages[-1]
+
+
+def test_resolve_tool_result_pruning(monkeypatch) -> None:
+    from benchmarks.utils.miniswe.context import resolve_tool_result_pruning
+
+    monkeypatch.delenv("HARBOR_MINI_TOOL_RESULT_PRUNING", raising=False)
+    assert resolve_tool_result_pruning() is True
+    assert resolve_tool_result_pruning(False) is False
+    monkeypatch.setenv("HARBOR_MINI_TOOL_RESULT_PRUNING", "off")
+    assert resolve_tool_result_pruning() is False
+    monkeypatch.setenv("HARBOR_MINI_TOOL_RESULT_PRUNING", "on")
+    assert resolve_tool_result_pruning() is True
