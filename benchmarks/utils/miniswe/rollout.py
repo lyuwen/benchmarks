@@ -77,6 +77,20 @@ class MiniRolloutSettings(BaseModel):
             "(used by SWE-bench images to activate the testbed conda env)"
         ),
     )
+    max_output_chars: int = Field(
+        default=0,
+        description=(
+            "Cap each command observation (head+tail kept); 0 disables. Prevents "
+            "one huge command output from exhausting the model context."
+        ),
+    )
+    context_budget_tokens: int | None = Field(
+        default=None,
+        description=(
+            "Per-request prompt budget. Older message contents are trimmed so the "
+            "provider's max_prompt_tokens limit is not exceeded; None disables."
+        ),
+    )
     trace_path: str | None = Field(
         default=None, description="Path of the redacted native mini trace"
     )
@@ -167,6 +181,7 @@ def run_mini_rollout(
         env=settings.env,
         bash_env_file=settings.bash_env_file,
         deadline=deadline,
+        max_output_chars=settings.max_output_chars,
     )
 
     if model is None:
@@ -181,6 +196,11 @@ def run_mini_rollout(
                 getattr(getattr(model, "config", None), "model_name", "injected")
             )
         )
+
+    if settings.context_budget_tokens:
+        from benchmarks.utils.miniswe.context import BudgetedMiniModel
+
+        model = BudgetedMiniModel(model, settings.context_budget_tokens)
 
     progress = MiniProgress(
         path=settings.progress_path,

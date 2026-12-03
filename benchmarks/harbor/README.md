@@ -337,6 +337,19 @@ mini's submitted patch is recorded in the trial history
 the checkout is reset before the rollout and committed afterwards so Harbor
 collect hooks (e.g. DeepSWE's `git diff <base> HEAD`) see the agent's work.
 
+mini resends the full transcript on every model call and has no compaction of
+its own, so long rollouts can exceed the provider's prompt-token limit. The
+Harbor mini adapter guards against that by default:
+
+- each command observation is capped (`--mini-max-output-chars`, default 20000
+  chars, env `HARBOR_MINI_MAX_OUTPUT_CHARS`);
+- oversized requests are trimmed to a prompt budget
+  (`--mini-context-limit-tokens`, default 800000 tokens, env
+  `HARBOR_MINI_CONTEXT_LIMIT_TOKENS`, otherwise 75% of the LLM config's
+  `max_prompt_tokens`). Older message contents are replaced with a placeholder
+  while roles/tool-call structure and the latest turns are preserved; the
+  exported history keeps the full transcript.
+
 ## `harbor-eval` methodology
 
 `harbor-eval <run-dir>` reports:

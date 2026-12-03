@@ -77,6 +77,7 @@ class WorkspaceEnvironmentConfig:
         forward_env: list[str] | None = None,
         bash_env_file: str | None = None,
         deadline: float | None = None,
+        max_output_chars: int = 0,
     ) -> None:
         self.cwd = cwd
         self.timeout = timeout
@@ -85,6 +86,7 @@ class WorkspaceEnvironmentConfig:
         self.forward_env = list(forward_env or [])
         self.bash_env_file = bash_env_file
         self.deadline = deadline
+        self.max_output_chars = max_output_chars
 
     def model_dump(self) -> dict[str, Any]:
         """Return a JSON-serializable dump (mirrors mini's config classes)."""
@@ -95,6 +97,7 @@ class WorkspaceEnvironmentConfig:
             "env": dict(self.env),
             "forward_env": list(self.forward_env),
             "bash_env_file": self.bash_env_file,
+            "max_output_chars": self.max_output_chars,
         }
 
 
@@ -167,7 +170,9 @@ class WorkspaceEnvironment:
 
         if result.timeout_occurred:
             return {
-                "output": self._merge_streams(result.stdout, result.stderr),
+                "output": self._truncate_observation(
+                    self._merge_streams(result.stdout, result.stderr)
+                ),
                 "returncode": -1,
                 "exception_info": (
                     f"Command timed out after {budget:g} seconds. The command was "
@@ -181,7 +186,11 @@ class WorkspaceEnvironment:
         output = self._merge_streams(result.stdout, result.stderr)
         if result.exit_code != 0 and result.stderr and not result.stdout:
             output = result.stderr
-        return {"output": output, "returncode": result.exit_code, "exception_info": ""}
+        return {
+            "output": self._truncate_observation(output),
+            "returncode": result.exit_code,
+            "exception_info": "",
+        }
 
     # -- helpers -----------------------------------------------------------------
 
@@ -189,6 +198,15 @@ class WorkspaceEnvironment:
         return self.config.deadline is not None and (
             time.monotonic() >= self.config.deadline
         )
+
+    def _truncate_observation(self, output: str) -> str:
+        """Cap a command observation before mini appends it to the transcript."""
+        limit = int(getattr(self.config, "max_output_chars", 0) or 0)
+        if limit <= 0:
+            return output
+        from benchmarks.utils.miniswe.context import truncate_observation
+
+        return truncate_observation(output, limit)
 
     def _resolve_timeout(self, timeout: int | None = None) -> float:
         """Per-command budget, clamped by the remaining rollout deadline."""
