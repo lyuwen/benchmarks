@@ -180,6 +180,19 @@ The one supported workspace backend is local Docker (`--workspace docker`);
    the `openhands-egress-static` image and a writable state root
    (`OH_EGRESS_STATE_ROOT`, default `/var/tmp/openhands-egress`;
    `OH_EGRESS_IMAGE` overrides the image).
+
+   **Shared-verifier phase networking.** Harbor can request a different network
+   policy for the verifier phase than for the agent. A shared verifier runs in
+   the *same* container, so the adapter cannot switch its network after the
+   agent (the egress sidecar owns the namespace). Such tasks are rejected at
+   preflight by default. Passing
+   `--allow-shared-verifier-network-mismatch` runs the verifier under the
+   agent's (stricter) policy instead — appropriate for hermetic verifier
+   scripts — and records the requested/effective verifier network modes and a
+   `verifier_network_deviation` flag in `metadata.json` and each trial's
+   `effective_settings`. A **separate** verifier sandbox always honors the
+   requested verifier policy exactly, so prefer it when the verifier needs the
+   broader network.
 4. **Agent.** The SDK conversation runs the verbatim instruction with the
    default tools and configured condenser. `[agent].timeout_sec` is enforced as
    a **total** budget across fake-user continuations; on expiry the conversation
@@ -394,7 +407,7 @@ Later dataset gates (not part of the initial delivery):
 | Gate | Status |
 |---|---|
 | DeepSWE | Supported by the loader and runner (all 113 tasks load: separate verifier, baked `tests/Dockerfile`, collect hook, named rewards, artifact handoff, `no-network` agent + verifier). Remaining before claiming parity: the DeepSWE dataset profile (`-1` crash sentinel → verifier error, git-finalize before collect, oracle/no-op parity vs pinned Pier). |
-| SWE-bench Pro V2 | Pin a separate V2 checkout; reproduce offline agent phase + fresh-sandbox patch replay. |
+| SWE-bench Pro V2 | Loader: 642/642 tasks (`schema_version` 1.4, prebuilt `ghcr.io/scaleapi/swe-bench_pro-v2` images, shared verifier, `artifacts`/collect hooks empty). The config asks for `agent=no-network` + `verifier=public`; the hermetic verifier scripts run under `--allow-shared-verifier-network-mismatch` (or use a separate verifier sandbox for exact phase networking). Remaining for parity: oracle/no-op gate against the locked re-grader (fresh-sandbox patch replay), and a real-image smoke. The blackbox-harness entry point does not apply (it needs public agent networking). |
 | Converted MiMo Code / Terminal | Loader/workspace support exists (schema 1.4, workdir, healthcheck, verifier user); compare a sample against the reference job before claiming parity. |
 
 Parity comparisons must replay the same known submission (oracle / no-op /

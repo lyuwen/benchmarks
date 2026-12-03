@@ -314,6 +314,9 @@ def main() -> None:
         docker_image_prefix=args.docker_image_prefix,
         agent_plugin_image=args.agent_plugin_image,
         verifier_enabled=not args.skip_verifier,
+        allow_shared_verifier_network_mismatch=(
+            args.allow_shared_verifier_network_mismatch
+        ),
         primary_reward_key=args.primary_reward_key,
         workspace_memory_limit=args.workspace_memory_limit,
         agent_timeout_override=args.agent_timeout,

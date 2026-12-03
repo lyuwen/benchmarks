@@ -58,6 +58,7 @@ def _evaluation(
     verifier_enabled: bool = True,
     agent_timeout_override: float | None = None,
     verifier_timeout_override: float | None = None,
+    allow_shared_verifier_network_mismatch: bool = False,
 ) -> HarborEvaluation:
     return HarborEvaluation(
         metadata=_metadata(output_dir),
@@ -66,6 +67,7 @@ def _evaluation(
         docker_image_prefix=None,
         agent_plugin_image="openhands/agent-plugin",
         verifier_enabled=verifier_enabled,
+        allow_shared_verifier_network_mismatch=(allow_shared_verifier_network_mismatch),
         primary_reward_key="reward",
         workspace_memory_limit="14g",
         agent_timeout_override=agent_timeout_override,
@@ -515,3 +517,26 @@ def test_llm_egress_config_pins_hostname(monkeypatch: pytest.MonkeyPatch) -> Non
     endpoints, extra_hosts = run_infer._llm_egress_config("https://api.example.test/v1")
     assert [endpoint.ports for endpoint in endpoints] == [(443,)]
     assert extra_hosts == {"api.example.test": "203.0.113.10"}
+
+
+def test_capabilities_allow_shared_verifier_network_mismatch_opt_in(
+    tmp_path: Path,
+) -> None:
+    dataset = tmp_path / "dataset"
+    write_task(
+        dataset,
+        "mismatch",
+        task_toml=(
+            'schema_version = "1.3"\n\n'
+            '[verifier]\nnetwork_mode = "public"\n\n'
+            '[agent]\nnetwork_mode = "no-network"\n\n'
+            '[environment]\ndocker_image = "img"\n'
+        ),
+    )
+    evaluator = _evaluation(
+        tmp_path / "run",
+        dataset,
+        allow_shared_verifier_network_mismatch=True,
+    )
+    evaluator.prepare_instances()
+    evaluator._validate_task_capabilities()

@@ -374,6 +374,17 @@ class HarborEvaluation(Evaluation):
     )
     agent_plugin_image: str = Field(default=DEFAULT_AGENT_PLUGIN_IMAGE)
     verifier_enabled: bool = Field(default=True)
+    allow_shared_verifier_network_mismatch: bool = Field(
+        default=False,
+        description=(
+            "Allow a shared verifier whose requested network_mode differs from "
+            "the agent container policy. The verifier then runs under the agent's "
+            "(stricter) policy; the deviation is recorded per trial. Needed for "
+            "datasets whose Harbor config asks for a public verifier on a "
+            "no-network agent (e.g. SWE-bench Pro V2) but whose verifier scripts "
+            "are hermetic. Separate verifier sandboxes honor the exact policy."
+        ),
+    )
     primary_reward_key: str = Field(default="reward")
     workspace_memory_limit: str | None = Field(default=DEFAULT_WORKSPACE_MEMORY_LIMIT)
     agent_timeout_override: float | None = Field(default=None)
@@ -463,15 +474,28 @@ class HarborEvaluation(Evaluation):
                 desired_verifier_mode is not None
                 and desired_verifier_mode != agent_mode
             ):
-                errors.append(
-                    (
+                if self.allow_shared_verifier_network_mismatch:
+                    logger.warning(
+                        "Shared verifier for %s requested network_mode=%r but the "
+                        "agent container has %r; running it under the agent "
+                        "policy (explicit --allow-shared-verifier-network-mismatch)",
                         task.id,
-                        "shared verifier requires network_mode="
-                        f"{desired_verifier_mode!r} but the agent container has "
-                        f"network_mode={agent_mode!r}; use a separate verifier "
-                        "sandbox for a different verifier network policy",
+                        desired_verifier_mode,
+                        agent_mode,
                     )
-                )
+                else:
+                    errors.append(
+                        (
+                            task.id,
+                            "shared verifier requires network_mode="
+                            f"{desired_verifier_mode!r} but the agent container "
+                            f"has network_mode={agent_mode!r}; use a separate "
+                            "verifier sandbox for a different verifier network "
+                            "policy, or pass "
+                            "--allow-shared-verifier-network-mismatch to run the "
+                            "verifier under the agent's (stricter) policy",
+                        )
+                    )
         if errors:
             task_id, message = errors[0]
             raise HarborTaskError(
@@ -622,6 +646,11 @@ class HarborEvaluation(Evaluation):
             task.config.environment.workdir, image_workdir(image.reference)
         )
         task_env = resolve_env_templates(task.config.environment.env)
+        agent_phase_mode, verifier_phase_mode = resolve_phase_network_modes(task.config)
+        shared_verifier = resolve_verifier_mode(task.config) != VERIFIER_MODE_SEPARATE
+        verifier_effective_mode = (
+            agent_phase_mode if shared_verifier else verifier_phase_mode
+        )
         (
             network_policy,
             agent_network_mode,
@@ -641,6 +670,11 @@ class HarborEvaluation(Evaluation):
             "agent_plugin_image": self.agent_plugin_image,
             "env_keys": sorted(task_env),
             "network_mode": agent_network_mode,
+            "verifier_network_mode": verifier_phase_mode,
+            "verifier_network_mode_effective": verifier_effective_mode,
+            "verifier_network_deviation": (
+                shared_verifier and verifier_phase_mode != agent_phase_mode
+            ),
             "network_policy_mode": effective_policy_mode,
             "network_policy_digest": network_policy_digest,
             "network_extra_hosts": sorted(network_extra_hosts),
@@ -784,6 +818,13 @@ class HarborEvaluation(Evaluation):
                 "workdir": settings.get("workdir"),
                 "verifier_mode": verifier_mode,
                 "network_mode": settings.get("network_mode"),
+                "verifier_network_mode": settings.get("verifier_network_mode"),
+                "verifier_network_mode_effective": settings.get(
+                    "verifier_network_mode_effective"
+                ),
+                "verifier_network_deviation": settings.get(
+                    "verifier_network_deviation"
+                ),
                 "network_policy_mode": settings.get("network_policy_mode"),
                 "network_policy_digest": settings.get("network_policy_digest"),
                 "effective_settings": settings,
@@ -1176,6 +1217,17 @@ def build_parser():
         help="Override [verifier].timeout_sec for every task (seconds).",
     )
     parser.add_argument(
+        "--allow-shared-verifier-network-mismatch",
+        action="store_true",
+        help=(
+            "Allow a shared verifier whose requested network_mode differs from "
+            "the agent container policy: the verifier runs under the agent's "
+            "(stricter) policy and the deviation is recorded. Use for hermetic "
+            "verifier scripts (e.g. SWE-bench Pro V2) when a separate verifier "
+            "sandbox is not desired; separately sandboxed verifiers are exact."
+        ),
+    )
+    parser.add_argument(
         "--no-detach-docker-logs",
         action="store_true",
         help="Do not stream task container logs into the instance log.",
@@ -1279,6 +1331,9 @@ def main() -> None:
         docker_image_prefix=args.docker_image_prefix,
         agent_plugin_image=args.agent_plugin_image,
         verifier_enabled=not args.skip_verifier,
+        allow_shared_verifier_network_mismatch=(
+            args.allow_shared_verifier_network_mismatch
+        ),
         primary_reward_key=args.primary_reward_key,
         workspace_memory_limit=args.workspace_memory_limit,
         agent_timeout_override=args.agent_timeout,
