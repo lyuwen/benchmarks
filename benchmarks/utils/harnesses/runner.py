@@ -15,13 +15,17 @@ the repository path and the prompt. This module does the rest for one instance:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
 import re
 import shlex
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
+
+import jinja2
 
 from benchmarks.utils.execution_judge import ExecutionBasedJudge
 from benchmarks.utils.harnesses.base import create_harness
@@ -96,6 +100,136 @@ class HarnessRunResult:
     warnings: list[str] = field(default_factory=list)
 
 
+@dataclass
+class HarnessMemory:
+    """One optional harness memory-file installation (CLAUDE.md / AGENTS.md)."""
+
+    source: str
+    target: str
+    sha256: str
+    content: str
+    rendered: bool = False
+    home_paths: list[str] = field(default_factory=list)
+    project_paths: list[str] = field(default_factory=list)
+    project_backups: dict[str, str | None] = field(default_factory=dict)
+    restored: bool = False
+
+    @property
+    def destinations(self) -> list[str]:
+        return [*self.home_paths, *self.project_paths]
+
+
+def _memory_should_render(path: Path, content: str, mode: str) -> bool:
+    """Resolve ``--harness-memory-render`` for one file."""
+    if mode == "on":
+        return True
+    if mode == "off":
+        return False
+    return path.suffix in {".j2", ".jinja", ".jinja2"} or (
+        "{{" in content or "{%" in content
+    )
+
+
+def render_memory_content(
+    content: str,
+    *,
+    source: str,
+    mode: str,
+    context: dict[str, Any] | None,
+) -> tuple[str, bool]:
+    """Render the optional memory file as a Jinja template when enabled."""
+    if not _memory_should_render(Path(source), content, mode):
+        return content, False
+    try:
+        rendered = (
+            jinja2.Environment(undefined=jinja2.StrictUndefined, autoescape=False)
+            .from_string(content)
+            .render(**(context or {}))
+        )
+    except jinja2.TemplateError as exc:
+        raise RuntimeError(
+            f"Failed to render harness memory template {source!r}: {exc}"
+        ) from exc
+    return rendered, True
+
+
+def _install_home_memory(
+    workspace: DockerContainerWorkspace,
+    harness: Any,
+    installed: Any,
+    config: HarnessConfig,
+    repo_path: str,
+    *,
+    template_context: dict[str, Any] | None = None,
+) -> HarnessMemory | None:
+    """Install the optional memory file into the harness home/config dirs."""
+    if not config.memory_file:
+        return None
+    source = Path(config.memory_file)
+    raw = source.read_text(encoding="utf-8")
+    content, rendered = render_memory_content(
+        raw,
+        source=str(source),
+        mode=config.memory_render,
+        context=template_context,
+    )
+    paths = harness.memory_paths(installed, repo_path)
+    home_paths = (
+        list(paths.get("home", [])) if config.memory_target in ("home", "both") else []
+    )
+    project_paths = (
+        list(paths.get("project", []))
+        if config.memory_target in ("project", "both")
+        else []
+    )
+    for path in home_paths:
+        workspace.write_text(content, path)
+    logger.info(
+        "Installed harness memory file %s into %d home path(s)",
+        source,
+        len(home_paths),
+    )
+    return HarnessMemory(
+        source=str(source),
+        target=config.memory_target,
+        sha256=hashlib.sha256(content.encode("utf-8")).hexdigest(),
+        content=content,
+        rendered=rendered,
+        home_paths=home_paths,
+        project_paths=project_paths,
+    )
+
+
+def _install_project_memory(
+    workspace: DockerContainerWorkspace, memory: HarnessMemory
+) -> None:
+    """Install project-root memory after the repo reset; remember originals."""
+    for path in memory.project_paths:
+        memory.project_backups[path] = (
+            workspace.read_text(path) if workspace.path_exists(path) else None
+        )
+        workspace.write_text(memory.content, path)
+    if memory.project_paths:
+        logger.info(
+            "Installed harness memory file into %d project path(s)",
+            len(memory.project_paths),
+        )
+
+
+def _restore_project_memory(
+    workspace: DockerContainerWorkspace, memory: HarnessMemory | None
+) -> None:
+    """Restore project-root memory so it never leaks into the candidate patch."""
+    if memory is None or memory.restored:
+        return
+    memory.restored = True
+    for path, original in memory.project_backups.items():
+        if original is None:
+            workspace.execute_command(f"rm -f {shlex.quote(path)}", timeout=30)
+        else:
+            workspace.write_text(original, path)
+
+
 def run_harness_instance(
     request: HarnessRunRequest,
     *,
@@ -117,10 +251,29 @@ def run_harness_instance(
     distribution = ensure_distribution(config)
     harness = create_harness(config.name)
     installed = harness.install(workspace, distribution, config)
+    memory = _install_home_memory(
+        workspace,
+        harness,
+        installed,
+        config,
+        request.repo_path,
+        template_context={
+            "instance": request.instance.data,
+            "request": request,
+            "repo_path": request.repo_path,
+            "base_commit": request.base_commit,
+            "attempt": request.attempt,
+            "max_iterations": request.max_iterations,
+            "output_dir": request.output_dir,
+        },
+    )
 
     checkout_commit, baseline_untracked = prepare_repository(
         workspace, request.repo_path, request.base_commit
     )
+    if memory is not None:
+        _install_project_memory(workspace, memory)
+        baseline_untracked |= set(memory.project_paths)
 
     upstream_url, upstream_api_key, upstream_model, harness_model = (
         upstream_credentials(llm, config)
@@ -188,6 +341,7 @@ def run_harness_instance(
         if harness_run.exit_code != 0:
             warnings.append(f"harness exited with code {harness_run.exit_code}")
     finally:
+        _restore_project_memory(workspace, memory)
         try:
             manager.finish(config.rollout_finish_timeout_sec)
         except RolloutManagerError as exc:
@@ -204,6 +358,7 @@ def run_harness_instance(
         warnings.append("rollout export contains no captured requests")
         logger.warning("No rollout requests captured for %s", instance_id)
 
+    _restore_project_memory(workspace, memory)
     git_patch = collect_patch(
         workspace,
         request.repo_path,
@@ -230,6 +385,15 @@ def run_harness_instance(
         baseline_untracked=baseline_untracked,
         warnings=warnings,
     )
+    if memory is not None:
+        history["memory"] = {
+            "source": memory.source,
+            "target": memory.target,
+            "sha256": memory.sha256,
+            "destinations": memory.destinations,
+            "rendered": memory.rendered,
+            "restored_after_run": memory.restored,
+        }
     history_path = history_file_path(output_dir, instance_id, request.attempt)
     streamlined_path = streamlined_history_file_path(
         output_dir, instance_id, request.attempt

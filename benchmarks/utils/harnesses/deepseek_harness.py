@@ -44,6 +44,7 @@ HOME_DIR = f"{WORK_DIR}/home"
 DSH_HOME = f"{WORK_DIR}/dsh-home"
 PATCH_PATH = f"{WORK_DIR}/dsh-patch.json"
 TASK_PATH = f"{WORK_DIR}/task.txt"
+MEMORY_FILENAME = "AGENTS.md"
 
 # Benchmark-only provider route configured through the --patch overlay.
 PROVIDER_ID = "benchmark"
@@ -146,6 +147,18 @@ class DeepSeekHarness:
         )
 
     # -------------------- configuration -----------------------------------
+
+    def memory_paths(
+        self, installed: InstalledHarness, repo_path: str
+    ) -> dict[str, list[str]]:
+        """AGENTS.md read locations: dsh home and project root."""
+        return {
+            "home": [
+                f"{DSH_HOME}/{MEMORY_FILENAME}",
+                f"{HOME_DIR}/.dsh/{MEMORY_FILENAME}",
+            ],
+            "project": [f"{repo_path}/{MEMORY_FILENAME}"],
+        }
 
     def permission_mode(self, config: HarnessConfig) -> str:
         """Resolve the dsh permission preset for this run."""

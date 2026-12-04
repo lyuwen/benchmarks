@@ -64,6 +64,12 @@ class Harness(Protocol):
         config: HarnessConfig,
     ) -> InstalledHarness: ...
 
+    def memory_paths(
+        self, installed: InstalledHarness, repo_path: str
+    ) -> dict[str, list[str]]:
+        """Container paths where this harness reads its memory file."""
+        ...
+
     def run(
         self,
         workspace: DockerContainerWorkspace,

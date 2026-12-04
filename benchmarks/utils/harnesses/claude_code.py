@@ -42,6 +42,7 @@ HOME_DIR = f"{WORK_DIR}/home"
 CONFIG_DIR = f"{WORK_DIR}/claude-config"
 SETTINGS_PATH = f"{WORK_DIR}/settings.json"
 INSTRUCTION_PATH = f"{WORK_DIR}/instruction.txt"
+MEMORY_FILENAME = "CLAUDE.md"
 
 # A `-p` run may wait up to 10 minutes after the final turn for background work.
 # Benchmark rollouts should not.
@@ -125,6 +126,18 @@ class ClaudeCodeHarness:
             instruction_path=INSTRUCTION_PATH,
             version=version_text,
         )
+
+    def memory_paths(
+        self, installed: InstalledHarness, repo_path: str
+    ) -> dict[str, list[str]]:
+        """CLAUDE.md read locations: harness config home and project root."""
+        return {
+            "home": [
+                f"{CONFIG_DIR}/{MEMORY_FILENAME}",
+                f"{HOME_DIR}/.claude/{MEMORY_FILENAME}",
+            ],
+            "project": [f"{repo_path}/{MEMORY_FILENAME}"],
+        }
 
     # -------------------- configuration -----------------------------------
 

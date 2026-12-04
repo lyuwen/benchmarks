@@ -339,6 +339,30 @@ class HarnessConfig(BaseModel):
     )
 
     # ---- images ------------------------------------------------------------
+    memory_file: str | None = Field(
+        default=None,
+        description=(
+            "Optional local file installed as the harness's memory/instruction "
+            "file inside the task container (CLAUDE.md for claude-code, "
+            "AGENTS.md for deepseek-harness). Off by default."
+        ),
+    )
+    memory_render: Literal["auto", "on", "off"] = Field(
+        default="auto",
+        description=(
+            "Render the memory file as a Jinja template before installing it. "
+            "'auto' renders .j2/.jinja files and content containing Jinja "
+            "markers; 'on' always renders; 'off' installs the file verbatim."
+        ),
+    )
+    memory_target: Literal["home", "project", "both"] = Field(
+        default="home",
+        description=(
+            "Where the memory file is installed: the harness home/config dir, "
+            "the repository root, or both. Project-root files are restored after "
+            "the run so they never leak into the candidate patch."
+        ),
+    )
     skip_image_pull: bool = Field(
         default=False,
         description="Do not pull a missing task image; fail instead",
@@ -397,6 +421,37 @@ def add_harness_args(parser: ArgumentParser) -> None:
         help=(
             "Host cache directory for portable harness distributions "
             f"(default: ${HARNESS_CACHE_ENV} or {DEFAULT_CACHE_DIR})"
+        ),
+    )
+    group.add_argument(
+        "--harness-memory-file",
+        type=str,
+        default=None,
+        help=(
+            "Optional local file installed as the harness memory file inside the "
+            "task container (CLAUDE.md for claude-code, AGENTS.md for "
+            "deepseek-harness). Off by default."
+        ),
+    )
+    group.add_argument(
+        "--harness-memory-render",
+        choices=["auto", "on", "off"],
+        default="auto",
+        help=(
+            "Render --harness-memory-file as a Jinja template with the task "
+            "context (instance, repo_path, base_commit, ...). 'auto' (default) "
+            "renders .j2/.jinja files and files containing {{ }} / {% %}; "
+            "'off' installs the file verbatim."
+        ),
+    )
+    group.add_argument(
+        "--harness-memory-target",
+        choices=["home", "project", "both"],
+        default="home",
+        help=(
+            "Where --harness-memory-file goes: the harness home/config dir "
+            "(default), the repository root, or both. Project-root files are "
+            "restored after the run."
         ),
     )
     group.add_argument(
@@ -767,6 +822,9 @@ def harness_config_from_args(args: Any) -> HarnessConfig:
         rollout_log_upstream=args.rollout_log_upstream,
         rollout_log_upstream_max_chars=args.rollout_log_upstream_max_chars,
         skip_image_pull=args.skip_image_pull,
+        memory_file=args.harness_memory_file,
+        memory_target=args.harness_memory_target,
+        memory_render=args.harness_memory_render,
     )
 
 
@@ -813,6 +871,9 @@ def validate_harness_args(parser: ArgumentParser, args: Any) -> None:
                 "--harness-max-turns is not supported by deepseek-harness; "
                 "bound the run with --conversation-timeout instead"
             )
+    memory_file = getattr(args, "harness_memory_file", None)
+    if memory_file and not os.path.isfile(memory_file):
+        parser.error(f"--harness-memory-file does not exist: {memory_file}")
     parse_extra_env(args.harness_env)
     parse_headers(args.harness_header)
     try:
