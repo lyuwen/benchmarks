@@ -119,6 +119,28 @@ class HarnessMemory:
         return [*self.home_paths, *self.project_paths]
 
 
+def _memory_template_context(request: HarnessRunRequest) -> dict[str, Any]:
+    """Template variables available to a harness memory file.
+
+    Mirrors the common prompt-template context (``instance`` and derived names)
+    plus the run request, so workflow fragments can be shared between the user
+    instruction and the harness memory file.
+    """
+    repo = str(request.instance.data.get("repo") or "")
+    return {
+        "instance": request.instance.data,
+        "request": request,
+        "repo_path": request.repo_path,
+        "base_commit": request.base_commit,
+        "attempt": request.attempt,
+        "max_iterations": request.max_iterations,
+        "output_dir": request.output_dir,
+        "lang": str(request.instance.data.get("language") or "").lower(),
+        "workspace_dir_name": repo.split("/")[-1] if repo else "",
+        "actual_workspace_path": request.repo_path,
+    }
+
+
 def _memory_should_render(path: Path, content: str, mode: str) -> bool:
     """Resolve ``--harness-memory-render`` for one file."""
     if mode == "on":
@@ -257,15 +279,7 @@ def run_harness_instance(
         installed,
         config,
         request.repo_path,
-        template_context={
-            "instance": request.instance.data,
-            "request": request,
-            "repo_path": request.repo_path,
-            "base_commit": request.base_commit,
-            "attempt": request.attempt,
-            "max_iterations": request.max_iterations,
-            "output_dir": request.output_dir,
-        },
+        template_context=_memory_template_context(request),
     )
 
     checkout_commit, baseline_untracked = prepare_repository(

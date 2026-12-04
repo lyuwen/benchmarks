@@ -1,3 +1,4 @@
+{% set lang = instance.language | default("") | lower %}
 Follow these phases to resolve the issue:
 
 Phase 1. READING: read the problem and reword it in clearer terms
