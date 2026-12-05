@@ -225,6 +225,9 @@ def test_explicit_compaction_splits_into_marked_trajectory():
     assert after["kind"] == "conversation"
     assert after["loss_mask"] == [0, 0, 1]
     assert after["turns"][0]["context_compacted"] == "auto"
+    # A post-compaction continuation alone proves a compaction happened, even
+    # when the harness did not emit hint headers or a standalone summary turn.
+    assert after["contains_compaction"] is True
     assert_strict_messages(compaction)
 
 

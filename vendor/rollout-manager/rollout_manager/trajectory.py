@@ -300,7 +300,7 @@ class TrajectoryManager:
                 continue
 
             standalone = any(turn["standalone"] for turn in turns)
-            contains_compaction = any(turn["compaction"] for turn in turns)
+            contains_compaction = any(turn["compaction"] or turn.get("context_compacted") for turn in turns)
             if standalone:
                 # A standalone compaction trajectory is context plus one summary:
                 # only its final turn is trainable.
@@ -311,8 +311,12 @@ class TrajectoryManager:
             for turn in turns:
                 if turn["trained"]:
                     loss_mask[turn["message_index"]] = 1
-            messages = [_strict_message(node.message) for node in chain]
-            reasoning_content = [node.message.get("reasoning_content") or None for node in chain]
+            messages: list[dict[str, Any]] = []
+            reasoning_content: list[str | None] = []
+            for node in chain:
+                assert node.message is not None
+                messages.append(_strict_message(node.message))
+                reasoning_content.append(node.message.get("reasoning_content") or None)
             leaf_turn_index = path_turn_indices[-1]
             trajectories.append(
                 {

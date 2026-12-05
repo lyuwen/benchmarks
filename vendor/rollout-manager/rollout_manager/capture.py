@@ -38,7 +38,51 @@ from .trajectory import TrajectoryManager, TurnRecord
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["RolloutCapture", "SessionClosed"]
+__all__ = ["RolloutCapture", "SessionClosed", "detect_compaction_markers"]
+
+
+COMPACTION_INSTRUCTION_MARKERS = (
+    "You are now acting as a compaction engine",
+    "compaction engine for this AI coding assistant",
+)
+COMPACTED_CONTEXT_MARKERS = (
+    "<compacted-summary>",
+    "automatically generated checkpoint condensing",
+)
+
+
+def _prompt_text(prompt_messages: list[dict[str, Any]]) -> str:
+    parts: list[str] = []
+    for message in prompt_messages or []:
+        content = message.get("content")
+        if isinstance(content, str):
+            parts.append(content)
+        elif isinstance(content, list):
+            for block in content:
+                if isinstance(block, str):
+                    parts.append(block)
+                elif isinstance(block, dict) and isinstance(block.get("text"), str):
+                    parts.append(block["text"])
+        output = message.get("output")
+        if isinstance(output, str):
+            parts.append(output)
+    return "\n".join(parts)
+
+
+def detect_compaction_markers(prompt_messages: list[dict[str, Any]]) -> tuple[bool, bool]:
+    """Return ``(is_compaction_request, has_compacted_context)``.
+
+    Fallback for harnesses that do not send the Claude Code gateway hint headers
+    (e.g. DeepSeek Harness): the compaction summarizer request contains a fixed
+    instruction, and every request after a compaction carries the checkpoint
+    summary / ``<compacted-summary>`` block in its prompt. This is deliberately a
+    narrow marker check, not general request-shape inference.
+    """
+    text = _prompt_text(prompt_messages)
+    return (
+        any(marker in text for marker in COMPACTION_INSTRUCTION_MARKERS),
+        any(marker in text for marker in COMPACTED_CONTEXT_MARKERS),
+    )
 
 
 class SessionClosed(Exception):
@@ -75,6 +119,8 @@ class RolloutCapture:
         self.last_protocol: str | None = None
         self.lock = asyncio.Lock()
         self.last_summary: dict[str, Any] | None = None
+        self._expect_compacted_context = False
+        self._last_had_compacted_context = False
 
     @property
     def turn_count(self) -> int:
@@ -96,8 +142,31 @@ class RolloutCapture:
         turn: TurnRecord,
     ) -> None:
         """Record one exchange and refresh the on-disk snapshot."""
-        request_class = turn.client.get("request_class")
+        client_metadata = dict(turn.client)
+        is_compaction_request, has_compacted_context = detect_compaction_markers(prompt_messages)
+        request_class = client_metadata.get("request_class")
         request_class = str(request_class).lower() if request_class else None
+        if is_compaction_request and not request_class:
+            client_metadata["request_class"] = "compaction"
+            client_metadata.setdefault("compaction_trigger", "auto")
+            request_class = "compaction"
+        if has_compacted_context:
+            client_metadata.setdefault("context_compacted", "auto")
+            # The post-compaction continuation is itself the observable
+            # compaction boundary when the summarizer call was not captured.
+            if (
+                not is_compaction_request
+                and not self._last_had_compacted_context
+                and not self._expect_compacted_context
+            ):
+                client_metadata.setdefault("compaction_trigger", "detected")
+        if is_compaction_request:
+            self._expect_compacted_context = True
+        elif has_compacted_context and not self._last_had_compacted_context:
+            self._expect_compacted_context = False
+        self._last_had_compacted_context = has_compacted_context
+        if client_metadata != turn.client:
+            turn = dataclasses.replace(turn, client=client_metadata)
         compaction = bool(turn.client.get("compaction_trigger")) or request_class == "compaction"
         # A compaction request is split only when it is a side call (no tools);
         # one that carries tools stays a normal continuation but is labelled.
