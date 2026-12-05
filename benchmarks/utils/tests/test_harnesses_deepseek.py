@@ -103,7 +103,18 @@ def test_build_patch_configures_provider_and_compaction() -> None:
     }
     assert provider["headers"] == {"x-custom": "value"}
     assert rows["session-title-llm"]["disabled"] is True
-    assert rows["compaction-basic"]["config"]["thresholdRatio"] == 0.5
+    compaction = rows["compaction-basic"]["config"]
+    assert compaction["thresholdRatio"] == 0.5
+    # dsh's headroomTokens default (65536) would cap the effective threshold at
+    # contextWindow-reserved-65536 (~62k here), ignoring the configured ratio.
+    # The adapter sets a small headroom + summary cap so the ratio is effective.
+    assert compaction["headroomTokens"] == 8_000
+    assert compaction["maxTokens"] == 16_000
+    effective_threshold = min(
+        config.context_window * compaction["thresholdRatio"],
+        config.context_window - compaction["headroomTokens"],
+    )
+    assert effective_threshold == 64_000  # 50% of 128k, not the headroom cap
 
     no_compaction = DeepSeekHarness().build_patch(
         HarnessConfig(

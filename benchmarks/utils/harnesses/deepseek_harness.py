@@ -222,12 +222,26 @@ class DeepSeekHarness:
         ]
         if config.compaction_threshold > 0:
             # dsh expresses compaction pressure as a fraction of the context
-            # window, matching the percentage the benchmark exposes.
+            # window, matching the percentage the benchmark exposes. Its
+            # compaction-basic plugin defaults headroomTokens to 65536, which
+            # caps thresholdTokens at contextWindow - reserved - 65536: with a
+            # 128k window that compacts near ~55k tokens instead of the intended
+            # 80% (~102k). Set an explicit small headroom (and a summary output
+            # cap) so the configured ratio is the effective threshold.
             ratio = min(config.compaction_threshold / 100.0, 0.99)
+            compaction_config: dict[str, Any] = {
+                "thresholdRatio": ratio,
+                "auto": True,
+            }
+            if config.context_window > 0:
+                headroom = max(1024, min(8192, config.context_window // 16))
+                summary_cap = max(4096, min(16384, config.context_window // 8))
+                compaction_config["headroomTokens"] = headroom
+                compaction_config["maxTokens"] = summary_cap
             patch.append(
                 {
                     "id": "compaction-basic",
-                    "config": {"thresholdRatio": ratio, "auto": True},
+                    "config": compaction_config,
                 }
             )
         return patch
