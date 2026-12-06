@@ -162,12 +162,21 @@ def render_memory_content(
     """Render the optional memory file as a Jinja template when enabled."""
     if not _memory_should_render(Path(source), content, mode):
         return content, False
+    source_path = Path(source)
     try:
-        rendered = (
-            jinja2.Environment(undefined=jinja2.StrictUndefined, autoescape=False)
-            .from_string(content)
-            .render(**(context or {}))
-        )
+        if source_path.is_file():
+            env = jinja2.Environment(
+                loader=jinja2.FileSystemLoader(str(source_path.parent)),
+                undefined=jinja2.StrictUndefined,
+                autoescape=False,
+            )
+            rendered = env.get_template(source_path.name).render(**(context or {}))
+        else:
+            rendered = (
+                jinja2.Environment(undefined=jinja2.StrictUndefined, autoescape=False)
+                .from_string(content)
+                .render(**(context or {}))
+            )
     except jinja2.TemplateError as exc:
         raise RuntimeError(
             f"Failed to render harness memory template {source!r}: {exc}"

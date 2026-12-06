@@ -49,11 +49,25 @@ def test_default_template_output_unchanged_by_include_split() -> None:
     assert "Fix the bug." in prompt
 
 
-def test_workflow_memory_file_contains_development_style_nudge() -> None:
+def test_default_workflow_has_no_development_style_nudge() -> None:
     workflow = (PROMPTS / "workflow.md").read_text()
+    assert "<development-style>" not in workflow
+    assert "Phase 1. READING:" in workflow
+
+
+def test_subagents_workflow_adds_two_guidelines() -> None:
+    workflow = (PROMPTS / "workflow-subagents.md").read_text()
     assert "<development-style>" in workflow
     assert "subagent-driven development" in workflow
     assert "define the goal and acceptance criteria" in workflow
+
+
+def test_subagents_workflow_renders_with_phases() -> None:
+    env = Environment(loader=FileSystemLoader(str(PROMPTS)))
+    rendered = env.get_template("workflow-subagents.md").render(instance=INSTANCE)
+    assert "<development-style>" in rendered
+    assert "Phase 1. READING:" in rendered
+    assert "{{" not in rendered
 
 
 def test_workflow_memory_file_renders_with_task_context() -> None:
