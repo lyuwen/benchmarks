@@ -52,8 +52,8 @@ def test_default_template_output_unchanged_by_include_split() -> None:
 def test_workflow_memory_file_contains_development_style_nudge() -> None:
     workflow = (PROMPTS / "workflow.md").read_text()
     assert "<development-style>" in workflow
-    assert "subagent-assisted" in workflow
-    assert "goal and acceptance criteria" in workflow
+    assert "subagent-driven development" in workflow
+    assert "define the goal and acceptance criteria" in workflow
 
 
 def test_workflow_memory_file_renders_with_task_context() -> None:
