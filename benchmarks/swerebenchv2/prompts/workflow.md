@@ -1,4 +1,11 @@
 {% set lang = instance.language | default("") | lower %}
+
+<development-style>
+Prefer a goal-driven, subagent-assisted approach where it helps: define the
+goal and acceptance criteria up front, and delegate independent phases
+(exploration, testing, verification) to a small team of agents working toward
+the same final deliverables.
+</development-style>
 Follow these phases to resolve the issue:
 
 Phase 1. READING: read the problem and reword it in clearer terms

@@ -49,6 +49,13 @@ def test_default_template_output_unchanged_by_include_split() -> None:
     assert "Fix the bug." in prompt
 
 
+def test_workflow_memory_file_contains_development_style_nudge() -> None:
+    workflow = (PROMPTS / "workflow.md").read_text()
+    assert "<development-style>" in workflow
+    assert "subagent-assisted" in workflow
+    assert "goal and acceptance criteria" in workflow
+
+
 def test_workflow_memory_file_renders_with_task_context() -> None:
     from jinja2 import Environment, FileSystemLoader
 
