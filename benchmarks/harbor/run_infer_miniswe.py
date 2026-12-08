@@ -258,10 +258,16 @@ def build_harbor_mini_parser():
 def main() -> None:
     parser = build_harbor_mini_parser()
     args = parser.parse_args()
-    if args.use_legacy_tools or args.smart_fake_user or args.bind_dev_sdk:
+    if (
+        args.use_legacy_tools
+        or args.smart_fake_user
+        or args.bind_dev_sdk
+        or args.terminal_type != "auto"
+    ):
         parser.error(
-            "--use-legacy-tools, --smart-fake-user and --bind-dev-sdk are "
-            "OpenHands-agent options and only apply to harbor-infer"
+            "--use-legacy-tools, --smart-fake-user, --bind-dev-sdk and "
+            "--terminal-type are OpenHands-agent options and only apply to "
+            "harbor-infer"
         )
     from benchmarks.harbor.run_infer import _preflight_docker, _validate_cli
 

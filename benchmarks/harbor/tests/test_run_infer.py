@@ -17,6 +17,7 @@ from benchmarks.harbor.run_infer import (
     HarborEvaluation,
     _relative_to_run_dir,
     _stop_agent_execution,
+    agent_tools,
     build_parser,
     dev_sdk_bind_volumes,
     task_from_instance_data,
@@ -572,3 +573,25 @@ def test_dev_sdk_bind_volumes_map_vendored_modules() -> None:
     }
     assert all(volume.endswith(":ro") for volume in volumes)
     assert all(volume.startswith("/") for volume in volumes)
+
+
+def test_terminal_type_switch_forces_subprocess_backend() -> None:
+    from openhands.tools.terminal import TerminalTool
+
+    tools = agent_tools(terminal_type="subprocess")
+    terminal = next(tool for tool in tools if tool.name == TerminalTool.name)
+    assert terminal.params["terminal_type"] == "subprocess"
+    # Other tools keep their (default) parameters.
+    others = [tool for tool in tools if tool.name != TerminalTool.name]
+    assert others and all(tool.params == {} for tool in others)
+
+    auto = agent_tools(terminal_type="auto")
+    auto_terminal = next(tool for tool in auto if tool.name == TerminalTool.name)
+    assert "terminal_type" not in auto_terminal.params
+
+
+def test_terminal_type_flag_registered() -> None:
+    args = build_parser().parse_args(
+        ["cfg.json", "--tasks-path", "/tmp/tasks", "--terminal-type", "subprocess"]
+    )
+    assert args.terminal_type == "subprocess"

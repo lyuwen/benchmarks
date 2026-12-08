@@ -30,7 +30,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from ipaddress import IPv4Network
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlparse
 
 from omegaconf import OmegaConf
@@ -96,10 +96,12 @@ from benchmarks.utils.workspace_network import resolve_network_policy
 from openhands.sdk import LLM, Agent, BaseConversation, Conversation, get_logger
 from openhands.sdk.conversation.state import ConversationExecutionStatus
 from openhands.sdk.event.llm_convertible.system import SystemPromptEvent
+from openhands.sdk.tool import Tool
 from openhands.sdk.tool.tool import ToolDefinition
 from openhands.sdk.workspace import RemoteWorkspace
 from openhands.tools.preset.default import get_default_tools
 from openhands.tools.preset.legacy import get_legacy_tools
+from openhands.tools.terminal import TerminalTool
 from openhands.workspace.docker.network_policy import (
     AllowedEndpoint,
     WorkspaceNetworkPolicy,
@@ -169,6 +171,32 @@ def task_base_commit(task: HarborTask) -> str | None:
         if isinstance(value, str) and value.strip():
             return value.strip()
     return None
+
+
+def agent_tools(
+    *,
+    use_legacy_tools: bool = False,
+    terminal_type: Literal["auto", "tmux", "subprocess"] = "auto",
+) -> list[Tool]:
+    """Build the agent tool list, optionally forcing a terminal backend.
+
+    ``get_default_tools`` registers ``TerminalTool`` with its auto-detect
+    defaults (tmux when available, subprocess otherwise). Setting
+    ``terminal_type`` overrides that through the tool's ``params``.
+    """
+    if use_legacy_tools:
+        return list(get_legacy_tools(enable_browser=False))
+    tools = list(get_default_tools(enable_browser=False))
+    if terminal_type == "auto":
+        return tools
+    return [
+        tool.model_copy(
+            update={"params": {**tool.params, "terminal_type": terminal_type}}
+        )
+        if tool.name == TerminalTool.name
+        else tool
+        for tool in tools
+    ]
 
 
 def dev_sdk_bind_volumes() -> list[str]:
@@ -419,6 +447,13 @@ class HarborEvaluation(Evaluation):
     detach_docker_logs: bool = Field(default=True)
     use_legacy_tools: bool = Field(
         default=False, description="Use the legacy OpenHands tool set"
+    )
+    terminal_type: Literal["auto", "tmux", "subprocess"] = Field(
+        default="auto",
+        description=(
+            "TerminalTool backend: 'auto' (tmux if available, else subprocess), "
+            "'tmux', or 'subprocess' to disable tmux-style persistent terminals."
+        ),
     )
     smart_fake_user: bool = Field(
         default=False,
@@ -949,10 +984,9 @@ class HarborEvaluation(Evaluation):
                     self.metadata.llm,
                     self.metadata.condenser_config,
                 ),
-                tools=(
-                    get_legacy_tools(enable_browser=False)
-                    if self.use_legacy_tools
-                    else get_default_tools(enable_browser=False)
+                tools=agent_tools(
+                    use_legacy_tools=self.use_legacy_tools,
+                    terminal_type=self.terminal_type,
                 ),
                 system_prompt_kwargs={"cli_mode": True},
             )
@@ -1286,6 +1320,16 @@ def build_parser():
         ),
     )
     parser.add_argument(
+        "--terminal-type",
+        choices=["auto", "tmux", "subprocess"],
+        default="auto",
+        help=(
+            "Terminal backend for the default tool preset: 'auto' (tmux when "
+            "available, else subprocess), 'tmux', or 'subprocess' to switch off "
+            "tmux-style persistent terminals."
+        ),
+    )
+    parser.add_argument(
         "--use-legacy-tools",
         action="store_true",
         help="Use the legacy OpenHands tool set instead of the default preset.",
@@ -1347,6 +1391,13 @@ def _validate_cli(args: Any) -> None:
         )
     if args.max_retries < 0:
         raise SystemExit("--max-retries must be >= 0")
+    if getattr(args, "use_legacy_tools", False) and (
+        getattr(args, "terminal_type", "auto") != "auto"
+    ):
+        raise SystemExit(
+            "--terminal-type applies to the default TerminalTool preset; "
+            "it cannot be combined with --use-legacy-tools"
+        )
     if not os.path.isdir(args.tasks_path):
         raise SystemExit(f"--tasks-path is not a directory: {args.tasks_path}")
 
@@ -1420,6 +1471,7 @@ def main() -> None:
         verifier_timeout_override=args.verifier_timeout,
         detach_docker_logs=not args.no_detach_docker_logs,
         use_legacy_tools=args.use_legacy_tools,
+        terminal_type=args.terminal_type,
         smart_fake_user=args.smart_fake_user,
         bind_dev_sdk=args.bind_dev_sdk,
     )
