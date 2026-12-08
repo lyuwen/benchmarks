@@ -81,6 +81,7 @@ from benchmarks.utils.evaluation_utils import (
 )
 from benchmarks.utils.fake_user_response import (
     run_conversation_with_fake_user_response,
+    run_conversation_with_smart_fake_user_response,
     sync_remote_conversation_state,
 )
 from benchmarks.utils.mirror_config import get_mirror_env_commands
@@ -98,6 +99,7 @@ from openhands.sdk.event.llm_convertible.system import SystemPromptEvent
 from openhands.sdk.tool.tool import ToolDefinition
 from openhands.sdk.workspace import RemoteWorkspace
 from openhands.tools.preset.default import get_default_tools
+from openhands.tools.preset.legacy import get_legacy_tools
 from openhands.workspace.docker.network_policy import (
     AllowedEndpoint,
     WorkspaceNetworkPolicy,
@@ -167,6 +169,31 @@ def task_base_commit(task: HarborTask) -> str | None:
         if isinstance(value, str) and value.strip():
             return value.strip()
     return None
+
+
+def dev_sdk_bind_volumes() -> list[str]:
+    """Bind the vendored SDK modules into the injected agent server (dev mode).
+
+    Mirrors the SWE-bench ``--bind-dev-sdk`` behavior: the agent-server process
+    then imports the local SDK instead of the one baked into the plugin image,
+    which is required for client/server features newer than the image (e.g. the
+    replay condenser) and for SDK development.
+    """
+    sdk_base = Path(__file__).resolve().parents[2] / "vendor/software-agent-sdk"
+    volumes: list[str] = []
+    for module in ("tools", "sdk", "agent-server", "workspace"):
+        package = module.replace("-", "_")
+        source = sdk_base / f"openhands-{module}" / "openhands" / package
+        if not source.is_dir():
+            raise HarborTaskError(
+                f"--bind-dev-sdk requires {source} to exist; initialize the "
+                "vendor/software-agent-sdk submodule first"
+            )
+        volumes.append(
+            f"{source}:/agent-server/.venv/lib/python3.12/site-packages/"
+            f"openhands/{package}:ro"
+        )
+    return volumes
 
 
 def _sanitize_built_image_name(task_id: str, fingerprint: str) -> str:
@@ -390,6 +417,24 @@ class HarborEvaluation(Evaluation):
     agent_timeout_override: float | None = Field(default=None)
     verifier_timeout_override: float | None = Field(default=None)
     detach_docker_logs: bool = Field(default=True)
+    use_legacy_tools: bool = Field(
+        default=False, description="Use the legacy OpenHands tool set"
+    )
+    smart_fake_user: bool = Field(
+        default=False,
+        description=(
+            "Use the LLM-classified smart fake user response: when the agent's "
+            "last message says the work is done, ask it to call the finish tool"
+        ),
+    )
+    bind_dev_sdk: bool = Field(
+        default=False,
+        description=(
+            "Bind the vendored software-agent-sdk modules into the injected "
+            "agent server (development; also enables client/server features "
+            "newer than the plugin image)"
+        ),
+    )
 
     _task_set: HarborTaskSet | None = PrivateAttr(default=None)
     _tasks_by_id: dict[str, HarborTask] = PrivateAttr(default_factory=dict)
@@ -685,6 +730,9 @@ class HarborEvaluation(Evaluation):
         }
         self._trial_settings[instance.id] = settings
 
+        bind_volumes = dev_sdk_bind_volumes() if self.bind_dev_sdk else []
+        if self.bind_dev_sdk:
+            settings["bind_dev_sdk"] = True
         environment_upload = None
         if should_upload_environment_dir(
             task.environment_dir, docker_image=task.config.environment.docker_image
@@ -703,6 +751,7 @@ class HarborEvaluation(Evaluation):
             upload_environment_dir=environment_upload,
             network_policy=network_policy,
             extra_hosts=network_extra_hosts,
+            bind_volumes=bind_volumes,
             forward_env=list(forward_env or []),
             detach_logs=self.detach_docker_logs,
         )
@@ -900,7 +949,11 @@ class HarborEvaluation(Evaluation):
                     self.metadata.llm,
                     self.metadata.condenser_config,
                 ),
-                tools=get_default_tools(enable_browser=False),
+                tools=(
+                    get_legacy_tools(enable_browser=False)
+                    if self.use_legacy_tools
+                    else get_default_tools(enable_browser=False)
+                ),
                 system_prompt_kwargs={"cli_mode": True},
             )
             persist_callback = build_event_persistence_callback(
@@ -919,7 +972,12 @@ class HarborEvaluation(Evaluation):
             agent_timeout = self._agent_timeout(task)
             deadline = time.monotonic() + agent_timeout if agent_timeout else None
             try:
-                run_conversation_with_fake_user_response(
+                fake_user_runner = (
+                    run_conversation_with_smart_fake_user_response
+                    if self.smart_fake_user
+                    else run_conversation_with_fake_user_response
+                )
+                fake_user_runner(
                     conversation,
                     timeout=self.metadata.conversation_timeout,
                     deadline=deadline,
@@ -1228,6 +1286,28 @@ def build_parser():
         ),
     )
     parser.add_argument(
+        "--use-legacy-tools",
+        action="store_true",
+        help="Use the legacy OpenHands tool set instead of the default preset.",
+    )
+    parser.add_argument(
+        "--smart-fake-user",
+        action="store_true",
+        help=(
+            "Use the LLM-classified smart fake user response: when the agent's "
+            "last message says the work is done, ask it to call the finish tool."
+        ),
+    )
+    parser.add_argument(
+        "--bind-dev-sdk",
+        action="store_true",
+        help=(
+            "Bind the vendored vendor/software-agent-sdk modules into the "
+            "injected agent server (development; enables features newer than "
+            "the plugin image, e.g. the replay condenser)."
+        ),
+    )
+    parser.add_argument(
         "--no-detach-docker-logs",
         action="store_true",
         help="Do not stream task container logs into the instance log.",
@@ -1339,6 +1419,9 @@ def main() -> None:
         agent_timeout_override=args.agent_timeout,
         verifier_timeout_override=args.verifier_timeout,
         detach_docker_logs=not args.no_detach_docker_logs,
+        use_legacy_tools=args.use_legacy_tools,
+        smart_fake_user=args.smart_fake_user,
+        bind_dev_sdk=args.bind_dev_sdk,
     )
     evaluator.run(on_result=get_default_on_result_writer(evaluator.output_path))
 

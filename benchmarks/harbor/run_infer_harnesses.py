@@ -219,6 +219,11 @@ def build_harbor_harness_parser():
 def main() -> None:
     parser = build_harbor_harness_parser()
     args = parser.parse_args()
+    if args.use_legacy_tools or args.smart_fake_user or args.bind_dev_sdk:
+        parser.error(
+            "--use-legacy-tools, --smart-fake-user and --bind-dev-sdk are "
+            "OpenHands-agent options and only apply to harbor-infer"
+        )
     from benchmarks.harbor.run_infer import _preflight_docker, _validate_cli
 
     _validate_cli(args)

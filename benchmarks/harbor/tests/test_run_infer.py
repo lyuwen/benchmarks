@@ -17,6 +17,8 @@ from benchmarks.harbor.run_infer import (
     HarborEvaluation,
     _relative_to_run_dir,
     _stop_agent_execution,
+    build_parser,
+    dev_sdk_bind_volumes,
     task_from_instance_data,
 )
 from benchmarks.harbor.task import (
@@ -540,3 +542,33 @@ def test_capabilities_allow_shared_verifier_network_mismatch_opt_in(
     )
     evaluator.prepare_instances()
     evaluator._validate_task_capabilities()
+
+
+def test_openhands_only_flags_are_registered() -> None:
+    args = build_parser().parse_args(
+        [
+            "cfg.json",
+            "--tasks-path",
+            "/tmp/tasks",
+            "--use-legacy-tools",
+            "--smart-fake-user",
+            "--bind-dev-sdk",
+        ]
+    )
+    assert args.use_legacy_tools is True
+    assert args.smart_fake_user is True
+    assert args.bind_dev_sdk is True
+
+
+def test_dev_sdk_bind_volumes_map_vendored_modules() -> None:
+    volumes = dev_sdk_bind_volumes()
+    assert len(volumes) == 4
+    targets = {volume.rsplit(":", 2)[1] for volume in volumes}
+    assert targets == {
+        "/agent-server/.venv/lib/python3.12/site-packages/openhands/tools",
+        "/agent-server/.venv/lib/python3.12/site-packages/openhands/sdk",
+        "/agent-server/.venv/lib/python3.12/site-packages/openhands/agent_server",
+        "/agent-server/.venv/lib/python3.12/site-packages/openhands/workspace",
+    }
+    assert all(volume.endswith(":ro") for volume in volumes)
+    assert all(volume.startswith("/") for volume in volumes)
