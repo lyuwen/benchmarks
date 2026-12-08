@@ -100,7 +100,7 @@ from openhands.sdk.tool import Tool
 from openhands.sdk.tool.tool import ToolDefinition
 from openhands.sdk.workspace import RemoteWorkspace
 from openhands.tools.preset.default import get_default_tools
-from openhands.tools.preset.legacy import get_legacy_tools
+from openhands.tools.preset.legacy import ExecuteBashTool, get_legacy_tools
 from openhands.tools.terminal import TerminalTool
 from openhands.workspace.docker.network_policy import (
     AllowedEndpoint,
@@ -184,16 +184,21 @@ def agent_tools(
     defaults (tmux when available, subprocess otherwise). Setting
     ``terminal_type`` overrides that through the tool's ``params``.
     """
-    if use_legacy_tools:
-        return list(get_legacy_tools(enable_browser=False))
-    tools = list(get_default_tools(enable_browser=False))
+    tools = list(
+        get_legacy_tools(enable_browser=False)
+        if use_legacy_tools
+        else get_default_tools(enable_browser=False)
+    )
     if terminal_type == "auto":
         return tools
+    # Legacy exposes the same terminal backend as ExecuteBashTool (a
+    # TerminalTool subclass); patch whichever terminal tool the preset used.
+    terminal_names = {TerminalTool.name, ExecuteBashTool.name}
     return [
         tool.model_copy(
             update={"params": {**tool.params, "terminal_type": terminal_type}}
         )
-        if tool.name == TerminalTool.name
+        if tool.name in terminal_names
         else tool
         for tool in tools
     ]
@@ -1391,13 +1396,6 @@ def _validate_cli(args: Any) -> None:
         )
     if args.max_retries < 0:
         raise SystemExit("--max-retries must be >= 0")
-    if getattr(args, "use_legacy_tools", False) and (
-        getattr(args, "terminal_type", "auto") != "auto"
-    ):
-        raise SystemExit(
-            "--terminal-type applies to the default TerminalTool preset; "
-            "it cannot be combined with --use-legacy-tools"
-        )
     if not os.path.isdir(args.tasks_path):
         raise SystemExit(f"--tasks-path is not a directory: {args.tasks_path}")
 

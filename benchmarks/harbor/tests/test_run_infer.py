@@ -590,6 +590,16 @@ def test_terminal_type_switch_forces_subprocess_backend() -> None:
     assert "terminal_type" not in auto_terminal.params
 
 
+def test_terminal_type_switch_applies_to_legacy_execute_bash() -> None:
+    from openhands.tools.preset.legacy import ExecuteBashTool
+
+    tools = agent_tools(use_legacy_tools=True, terminal_type="subprocess")
+    execute = next(tool for tool in tools if tool.name == ExecuteBashTool.name)
+    assert execute.params["terminal_type"] == "subprocess"
+    others = [tool for tool in tools if tool.name != ExecuteBashTool.name]
+    assert others and all(tool.params == {} for tool in others)
+
+
 def test_terminal_type_flag_registered() -> None:
     args = build_parser().parse_args(
         ["cfg.json", "--tasks-path", "/tmp/tasks", "--terminal-type", "subprocess"]
