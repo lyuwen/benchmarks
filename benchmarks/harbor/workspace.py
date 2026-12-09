@@ -293,7 +293,14 @@ class HarborDockerWorkspace(DockerWorkspace):
     base_image: str = Field(description="Resolved task image reference.")
     agent_plugin_image: str = Field(
         default="openhands/agent-plugin",
-        description="Image providing the /agent-server volume.",
+        description="Image providing the /agent-server volume (glibc).",
+    )
+    agent_plugin_image_musl: str | None = Field(
+        default=None,
+        description=(
+            "Optional musl agent-plugin image used when the task image uses "
+            "musl libc (Alpine). The glibc plugin's interpreter cannot run there."
+        ),
     )
     task_env: dict[str, str] = Field(
         default_factory=dict,
@@ -344,16 +351,59 @@ class HarborDockerWorkspace(DockerWorkspace):
         self._image_digest_value = read_local_digest(self.base_image)
         return self.base_image
 
+    def _detect_task_libc(self, image: str) -> tuple[str, float | None]:
+        """Classify the task image's libc and, for glibc, its version."""
+        proc = self._run_docker(
+            [
+                "run",
+                "--rm",
+                "--platform",
+                self.platform,
+                "--entrypoint",
+                "",
+                image,
+                "ldd",
+                "--version",
+            ],
+            timeout=120,
+        )
+        text = f"{proc.stdout}\n{proc.stderr}".lower()
+        if "musl" in text:
+            return "musl", None
+        if proc.returncode == 0:
+            import re
+
+            match = re.search(r"(\d+)\.(\d+)", proc.stdout)
+            if match:
+                return "glibc", float(f"{match.group(1)}.{match.group(2)}")
+            return "glibc", None
+        return "unknown", None
+
     def _prepare_launch(self, image: str) -> ContainerLaunchSpec:
         from openhands.workspace.docker.flex_workspace import (
-            _detect_glibc_version,
             _get_base_image_path,
             _select_variant,
         )
 
+        libc, glibc_version = self._detect_task_libc(image)
+        if libc == "musl":
+            if not self.agent_plugin_image_musl:
+                raise RuntimeError(
+                    "task image uses musl libc (e.g. Alpine), which the glibc "
+                    "agent-plugin cannot run. Pass --agent-plugin-image-musl "
+                    "with a musl agent-plugin image (see "
+                    "benchmarks/harbor/docker/Dockerfile.agent-plugin-musl)."
+                )
+            plugin_image = self.agent_plugin_image_musl
+            variant = None
+            logger.info("Using musl agent-plugin for image %s", image)
+        else:
+            plugin_image = self.agent_plugin_image
+            variant = _select_variant(glibc_version)
+
         plugin_name = f"harbor-plugin-{uuid.uuid4().hex[:12]}"
         created = self._run_docker(
-            ["create", "--name", plugin_name, self.agent_plugin_image, "true"],
+            ["create", "--name", plugin_name, plugin_image, "true"],
             timeout=600,
         )
         if created.returncode != 0:
@@ -363,7 +413,6 @@ class HarborDockerWorkspace(DockerWorkspace):
             )
         self._plugin_container_name = plugin_name
         try:
-            variant = _select_variant(_detect_glibc_version(image, self.platform))
             variant_paths = (
                 (
                     f"/agent-server/variants/{variant}/bin",

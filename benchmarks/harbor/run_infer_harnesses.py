@@ -224,11 +224,12 @@ def main() -> None:
         or args.smart_fake_user
         or args.bind_dev_sdk
         or args.terminal_type != "auto"
+        or args.agent_plugin_image_musl
     ):
         parser.error(
-            "--use-legacy-tools, --smart-fake-user, --bind-dev-sdk and "
-            "--terminal-type are OpenHands-agent options and only apply to "
-            "harbor-infer"
+            "--use-legacy-tools, --smart-fake-user, --bind-dev-sdk, "
+            "--terminal-type and --agent-plugin-image-musl are OpenHands-agent "
+            "options and only apply to harbor-infer / harbor-infer-miniswe"
         )
     from benchmarks.harbor.run_infer import _preflight_docker, _validate_cli
 

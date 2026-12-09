@@ -433,6 +433,13 @@ class HarborEvaluation(Evaluation):
         ),
     )
     agent_plugin_image: str = Field(default=DEFAULT_AGENT_PLUGIN_IMAGE)
+    agent_plugin_image_musl: str | None = Field(
+        default=None,
+        description=(
+            "Musl agent-plugin image used for task images with musl libc "
+            "(e.g. Alpine). Required for such images; the glibc plugin cannot run."
+        ),
+    )
     verifier_enabled: bool = Field(default=True)
     allow_shared_verifier_network_mismatch: bool = Field(
         default=False,
@@ -783,6 +790,7 @@ class HarborEvaluation(Evaluation):
             base_image=image.reference,
             working_dir=workdir,
             agent_plugin_image=self.agent_plugin_image,
+            agent_plugin_image_musl=self.agent_plugin_image_musl,
             task_env=task_env,
             cpus=task.config.environment.cpus,
             memory_mb=task.config.environment.memory_mb,
@@ -1267,6 +1275,15 @@ def build_parser():
         ),
     )
     parser.add_argument(
+        "--agent-plugin-image-musl",
+        default=None,
+        help=(
+            "Agent-plugin image for musl (Alpine) task images. The default "
+            "glibc plugin cannot start there. Build one with "
+            "benchmarks/harbor/docker/Dockerfile.agent-plugin-musl."
+        ),
+    )
+    parser.add_argument(
         "--agent-plugin-image",
         type=str,
         default=DEFAULT_AGENT_PLUGIN_IMAGE,
@@ -1459,6 +1476,7 @@ def main() -> None:
         tasks_path=str(tasks_path),
         docker_image_prefix=args.docker_image_prefix,
         agent_plugin_image=args.agent_plugin_image,
+        agent_plugin_image_musl=args.agent_plugin_image_musl,
         verifier_enabled=not args.skip_verifier,
         allow_shared_verifier_network_mismatch=(
             args.allow_shared_verifier_network_mismatch

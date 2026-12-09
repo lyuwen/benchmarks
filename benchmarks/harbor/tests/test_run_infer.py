@@ -605,3 +605,16 @@ def test_terminal_type_flag_registered() -> None:
         ["cfg.json", "--tasks-path", "/tmp/tasks", "--terminal-type", "subprocess"]
     )
     assert args.terminal_type == "subprocess"
+
+
+def test_musl_agent_plugin_flag_registered() -> None:
+    args = build_parser().parse_args(
+        [
+            "cfg.json",
+            "--tasks-path",
+            "/tmp/tasks",
+            "--agent-plugin-image-musl",
+            "registry/agent-plugin:musl",
+        ]
+    )
+    assert args.agent_plugin_image_musl == "registry/agent-plugin:musl"

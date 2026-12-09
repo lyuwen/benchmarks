@@ -324,6 +324,7 @@ def main() -> None:
         tasks_path=str(tasks_path),
         docker_image_prefix=args.docker_image_prefix,
         agent_plugin_image=args.agent_plugin_image,
+        agent_plugin_image_musl=args.agent_plugin_image_musl,
         verifier_enabled=not args.skip_verifier,
         allow_shared_verifier_network_mismatch=(
             args.allow_shared_verifier_network_mismatch
