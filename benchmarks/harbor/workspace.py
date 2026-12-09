@@ -337,6 +337,7 @@ class HarborDockerWorkspace(DockerWorkspace):
     )
 
     _plugin_container_name: str | None = PrivateAttr(default=None)
+    _musl_plugin_active: bool = PrivateAttr(default=False)
     _image_digest_value: str | None = PrivateAttr(default=None)
     _started_at: float = PrivateAttr(default=0.0)
 
@@ -396,10 +397,12 @@ class HarborDockerWorkspace(DockerWorkspace):
                 )
             plugin_image = self.agent_plugin_image_musl
             variant = None
+            self._musl_plugin_active = True
             logger.info("Using musl agent-plugin for image %s", image)
         else:
             plugin_image = self.agent_plugin_image
             variant = _select_variant(glibc_version)
+            self._musl_plugin_active = False
 
         plugin_name = f"harbor-plugin-{uuid.uuid4().hex[:12]}"
         created = self._run_docker(
@@ -480,6 +483,11 @@ class HarborDockerWorkspace(DockerWorkspace):
         except BaseException:
             self.cleanup()
             raise
+
+    @property
+    def musl_plugin_active(self) -> bool:
+        """Whether this workspace is running on the musl agent-plugin volume."""
+        return self._musl_plugin_active
 
     def _wait_for_health(self, timeout: float = 120.0) -> None:
         super()._wait_for_health(

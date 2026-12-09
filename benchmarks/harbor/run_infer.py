@@ -173,6 +173,23 @@ def task_base_commit(task: HarborTask) -> str | None:
     return None
 
 
+def effective_terminal_type(
+    requested: Literal["auto", "tmux", "subprocess"], *, musl_plugin: bool
+) -> Literal["auto", "tmux", "subprocess"]:
+    """Pick the terminal backend, avoiding tmux on the musl plugin by default.
+
+    tmux binaries shipped in the musl plugin volume are dynamically linked
+    against the plugin's musl toolchain; in older task images they can start
+    only partially, which makes libtmux raise TmuxObjectDoesNotExist while the
+    agent server creates the conversation. The PTY/subprocess backend has no
+    such dependency, so "auto" means subprocess whenever the musl plugin is in
+    use. An explicit --terminal-type tmux/subprocess is always honored.
+    """
+    if requested == "auto" and musl_plugin:
+        return "subprocess"
+    return requested
+
+
 def agent_tools(
     *,
     use_legacy_tools: bool = False,
@@ -999,7 +1016,12 @@ class HarborEvaluation(Evaluation):
                 ),
                 tools=agent_tools(
                     use_legacy_tools=self.use_legacy_tools,
-                    terminal_type=self.terminal_type,
+                    terminal_type=effective_terminal_type(
+                        self.terminal_type,
+                        musl_plugin=bool(
+                            getattr(workspace, "musl_plugin_active", False)
+                        ),
+                    ),
                 ),
                 system_prompt_kwargs={"cli_mode": True},
             )

@@ -20,6 +20,7 @@ from benchmarks.harbor.run_infer import (
     agent_tools,
     build_parser,
     dev_sdk_bind_volumes,
+    effective_terminal_type,
     task_from_instance_data,
 )
 from benchmarks.harbor.task import (
@@ -618,3 +619,12 @@ def test_musl_agent_plugin_flag_registered() -> None:
         ]
     )
     assert args.agent_plugin_image_musl == "registry/agent-plugin:musl"
+
+
+def test_effective_terminal_type_avoids_tmux_on_musl_plugin() -> None:
+    # The musl plugin's tmux can be partially broken on older task images; auto
+    # must fall back to the PTY backend that the agent server can always start.
+    assert effective_terminal_type("auto", musl_plugin=True) == "subprocess"
+    assert effective_terminal_type("auto", musl_plugin=False) == "auto"
+    assert effective_terminal_type("tmux", musl_plugin=True) == "tmux"
+    assert effective_terminal_type("subprocess", musl_plugin=True) == "subprocess"
