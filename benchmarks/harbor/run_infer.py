@@ -279,8 +279,12 @@ def dev_sdk_bind_volumes() -> list[str]:
     return volumes
 
 
-def build_agent_instruction(task: HarborTask) -> str:
-    """Add explicit finish/commit guidance to the task instruction."""
+def build_agent_instruction(
+    task: HarborTask, *, include_instructions: bool = True
+) -> str:
+    """Add explicit finish/commit guidance to the task instruction (optional)."""
+    if not include_instructions:
+        return task.instruction
     suffix = (
         _OPENHANDS_COMMIT_INSTRUCTION
         if task_base_commit(task) is not None
@@ -663,6 +667,13 @@ class HarborEvaluation(Evaluation):
             "Bind the vendored software-agent-sdk modules into the injected "
             "agent server (development; also enables client/server features "
             "newer than the plugin image)"
+        ),
+    )
+    include_finalize_instructions: bool = Field(
+        default=False,
+        description=(
+            "Append commit/finish guidance to the OpenHands instruction "
+            "(opt-in). The harness-side git finalize still runs either way."
         ),
     )
 
@@ -1058,7 +1069,9 @@ class HarborEvaluation(Evaluation):
         settings = dict(self._trial_settings.get(instance.id, {}))
         assert isinstance(workspace, HarborDockerWorkspace)
 
-        instruction = build_agent_instruction(task)
+        instruction = build_agent_instruction(
+            task, include_instructions=self.include_finalize_instructions
+        )
         baseline_untracked = self._capture_baseline_untracked(task, workspace, settings)
         phase = self._run_agent_phase(task, workspace, instance, trial_dir)
         events = phase.events
@@ -1213,7 +1226,9 @@ class HarborEvaluation(Evaluation):
         record-writing pipeline in :meth:`evaluate_instance`.
         """
         del trial_dir  # OpenHands needs no trial-scoped state here
-        instruction = build_agent_instruction(task)
+        instruction = build_agent_instruction(
+            task, include_instructions=self.include_finalize_instructions
+        )
         agent_started = time.monotonic()
         agent_status = AGENT_STATUS_COMPLETED
         agent_error: str | None = None
@@ -1600,6 +1615,14 @@ def build_parser():
         ),
     )
     parser.add_argument(
+        "--include-finalize-instructions",
+        action="store_true",
+        help=(
+            "Append commit/finish guidance to the OpenHands instruction. The "
+            "harness-side git finalize before collect runs regardless."
+        ),
+    )
+    parser.add_argument(
         "--use-legacy-tools",
         action="store_true",
         help="Use the legacy OpenHands tool set instead of the default preset.",
@@ -1735,6 +1758,7 @@ def main() -> None:
         verifier_timeout_override=args.verifier_timeout,
         detach_docker_logs=not args.no_detach_docker_logs,
         use_legacy_tools=args.use_legacy_tools,
+        include_finalize_instructions=args.include_finalize_instructions,
         terminal_type=args.terminal_type,
         smart_fake_user=args.smart_fake_user,
         bind_dev_sdk=args.bind_dev_sdk,

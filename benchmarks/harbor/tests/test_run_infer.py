@@ -725,3 +725,25 @@ def test_finalize_git_worktree_excludes_baseline_untracked(tmp_path) -> None:
     assert "xargs -0 git reset" in finalize_command
     assert "/tmp/harbor-baseline-untracked.bin" in finalize_command
     assert result["baseline_untracked"] == ["go.tar.gz"]
+
+
+def test_build_agent_instruction_can_be_disabled() -> None:
+    from types import SimpleNamespace
+
+    task = SimpleNamespace(
+        instruction="Fix the bug",
+        config=SimpleNamespace(metadata={"base_commit": "abc123"}),
+    )
+    assert (
+        build_agent_instruction(task, include_instructions=False)  # type: ignore[arg-type]
+        == "Fix the bug"
+    )
+
+
+def test_include_finalize_instructions_flag_registered() -> None:
+    default = build_parser().parse_args(["cfg.json", "--tasks-path", "/tmp/tasks"])
+    assert default.include_finalize_instructions is False
+    args = build_parser().parse_args(
+        ["cfg.json", "--tasks-path", "/tmp/tasks", "--include-finalize-instructions"]
+    )
+    assert args.include_finalize_instructions is True
