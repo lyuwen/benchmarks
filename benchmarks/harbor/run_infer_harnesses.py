@@ -83,6 +83,12 @@ def _harness_unsupported(task: HarborTask) -> str | None:
 class HarborHarnessEvaluation(HarborEvaluation):
     """Harbor evaluator whose per-instance agent loop is a blackbox harness."""
 
+    def _capture_baseline_untracked(
+        self, task: HarborTask, workspace: RemoteWorkspace, settings: dict[str, Any]
+    ) -> set[str]:
+        del task, workspace, settings
+        return set()
+
     def _finalize_before_collect(
         self,
         task: HarborTask,
@@ -90,8 +96,9 @@ class HarborHarnessEvaluation(HarborEvaluation):
         instance: EvalInstance,
         trial_dir: str,
         settings: dict[str, Any],
+        baseline_untracked: set[str] | None = None,
     ) -> dict[str, Any]:
-        del task, workspace, instance, trial_dir, settings
+        del task, workspace, instance, trial_dir, settings, baseline_untracked
         return {"status": "skipped", "reason": "harness runner owns finalization"}
 
     harness_config: HarnessConfig = Field(default_factory=HarnessConfig)

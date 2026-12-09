@@ -128,6 +128,12 @@ class HarborMiniEvaluation(HarborEvaluation):
                 f"{(reset.stderr or reset.stdout).strip()[:1000]}"
             )
 
+    def _capture_baseline_untracked(
+        self, task: HarborTask, workspace: RemoteWorkspace, settings: dict[str, Any]
+    ) -> set[str]:
+        del task, workspace, settings
+        return set()
+
     def _finalize_before_collect(
         self,
         task: HarborTask,
@@ -135,8 +141,9 @@ class HarborMiniEvaluation(HarborEvaluation):
         instance: EvalInstance,
         trial_dir: str,
         settings: dict[str, Any],
+        baseline_untracked: set[str] | None = None,
     ) -> dict[str, Any]:
-        del task, workspace, instance, trial_dir, settings
+        del task, workspace, instance, trial_dir, settings, baseline_untracked
         return {"status": "skipped", "reason": "mini finalizes inside its agent phase"}
 
     def _finalize_repo(self, workspace: RemoteWorkspace, workdir: str) -> None:

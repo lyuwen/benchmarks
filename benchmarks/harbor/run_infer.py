@@ -129,6 +129,7 @@ GIT_FINALIZE = (
     ">/dev/null 2>&1 || true"
 )
 
+_BASELINE_UNTRACKED_MANIFEST = "/tmp/harbor-baseline-untracked.bin"
 _OPENHANDS_COMMIT_INSTRUCTION = (
     "\n\nFinish requirements:\n"
     "- Before finishing, commit your work in the repository (for example "
@@ -288,8 +289,52 @@ def build_agent_instruction(task: HarborTask) -> str:
     return f"{task.instruction.rstrip()}{suffix}"
 
 
+def record_baseline_untracked(workspace: Any, workdir: str) -> set[str]:
+    """Record files already untracked in the image before the agent runs.
+
+    Mirrors the SWE-rebench-V2 baseline filter: image build artifacts (e.g. a Go
+    toolchain tarball) must never be added to the agent's patch, otherwise the
+    diff carries a binary blob and the verifier's ``git apply``/grading breaks.
+    Also writes a NUL-delimited manifest the finalize command unstages from.
+    """
+    try:
+        untracked = workspace.execute_command(
+            "git ls-files --others --exclude-standard -z", cwd=workdir
+        )
+    except Exception as exc:
+        logger.warning("Could not record baseline untracked files: %s", exc)
+        return set()
+    if untracked.exit_code != 0:
+        logger.warning(
+            "Could not list baseline untracked files: %s",
+            (untracked.stderr or untracked.stdout or "").strip()[:1000],
+        )
+        return set()
+    files = {path for path in (untracked.stdout or "").split("\0") if path.strip()}
+    if files:
+        logger.info(
+            "Excluding %d pre-existing untracked file(s) from the patch: %s",
+            len(files),
+            sorted(files)[:10],
+        )
+        write_manifest = workspace.execute_command(
+            "git ls-files --others --exclude-standard -z > "
+            f"{_BASELINE_UNTRACKED_MANIFEST}",
+            cwd=workdir,
+        )
+        if write_manifest.exit_code != 0:
+            logger.warning(
+                "Could not write baseline untracked manifest: %s",
+                (write_manifest.stderr or "").strip()[:1000],
+            )
+    return files
+
+
 def finalize_git_worktree(
-    workspace: Any, workdir: str, trial_dir: str | Path
+    workspace: Any,
+    workdir: str,
+    trial_dir: str | Path,
+    baseline_untracked: set[str] | None = None,
 ) -> dict[str, Any]:
     """Commit remaining worktree changes and dump git status into the trial.
 
@@ -304,11 +349,26 @@ def finalize_git_worktree(
         "status_path": None,
     }
     try:
-        finalized = workspace.execute_command(GIT_FINALIZE, cwd=workdir)
+        finalize_command = GIT_FINALIZE
+        if baseline_untracked:
+            # Stage everything, then unstage the pre-existing image artifacts so
+            # the WIP commit contains only agent changes.
+            finalize_command = (
+                "git add -A && "
+                f"if [ -s {_BASELINE_UNTRACKED_MANIFEST} ]; then "
+                f"xargs -0 git reset --quiet -- < {_BASELINE_UNTRACKED_MANIFEST} "
+                "|| true; fi && "
+                "git -c user.name='openhands' "
+                "-c user.email='openhands@all-hands.dev' "
+                "commit --no-verify --allow-empty-message "
+                "-m 'openhands rollout' >/dev/null 2>&1 || true"
+            )
+        finalized = workspace.execute_command(finalize_command, cwd=workdir)
         result["exit_code"] = finalized.exit_code
         result["stdout"] = (finalized.stdout or "").strip()[-2000:]
         result["stderr"] = (finalized.stderr or "").strip()[-2000:]
         result["status"] = "finalized" if finalized.exit_code == 0 else "failed"
+        result["baseline_untracked"] = sorted(baseline_untracked or ())
         status = workspace.execute_command(
             "git status --porcelain=v2 --branch; "
             "echo '--- HEAD ---'; git log -1 --oneline; "
@@ -956,6 +1016,20 @@ class HarborEvaluation(Evaluation):
             return self.verifier_timeout_override
         return task.config.verifier.timeout_sec
 
+    def _capture_baseline_untracked(
+        self,
+        task: HarborTask,
+        workspace: RemoteWorkspace,
+        settings: dict[str, Any],
+    ) -> set[str]:
+        """OpenHands path: snapshot pre-existing untracked image artifacts."""
+        if task_base_commit(task) is None:
+            return set()
+        workdir = str(
+            settings.get("workdir") or getattr(workspace, "working_dir", "/") or "/"
+        )
+        return record_baseline_untracked(workspace, workdir)
+
     def _finalize_before_collect(
         self,
         task: HarborTask,
@@ -963,6 +1037,7 @@ class HarborEvaluation(Evaluation):
         instance: EvalInstance,
         trial_dir: str,
         settings: dict[str, Any],
+        baseline_untracked: set[str] | None = None,
     ) -> dict[str, Any]:
         """OpenHands path: commit WIP and record git status before collect."""
         del instance
@@ -971,7 +1046,7 @@ class HarborEvaluation(Evaluation):
         workdir = str(
             settings.get("workdir") or getattr(workspace, "working_dir", "/") or "/"
         )
-        return finalize_git_worktree(workspace, workdir, trial_dir)
+        return finalize_git_worktree(workspace, workdir, trial_dir, baseline_untracked)
 
     def evaluate_instance(
         self, instance: EvalInstance, workspace: RemoteWorkspace
@@ -984,6 +1059,7 @@ class HarborEvaluation(Evaluation):
         assert isinstance(workspace, HarborDockerWorkspace)
 
         instruction = build_agent_instruction(task)
+        baseline_untracked = self._capture_baseline_untracked(task, workspace, settings)
         phase = self._run_agent_phase(task, workspace, instance, trial_dir)
         events = phase.events
         messages = phase.messages
@@ -994,7 +1070,12 @@ class HarborEvaluation(Evaluation):
         # A WIP or max-iteration rollout still needs a committed diff for the
         # collect hooks/verifier; OpenHands subclasses may skip this hook.
         git_finalize = self._finalize_before_collect(
-            task, workspace, instance, trial_dir, settings
+            task,
+            workspace,
+            instance,
+            trial_dir,
+            settings,
+            baseline_untracked=baseline_untracked,
         )
 
         # Harbor order: collect hooks -> artifacts -> (stop agent) -> verifier.

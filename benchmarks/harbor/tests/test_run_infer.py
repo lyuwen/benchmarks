@@ -25,6 +25,7 @@ from benchmarks.harbor.run_infer import (
     effective_terminal_type,
     finalize_git_worktree,
     max_iterations_reached,
+    record_baseline_untracked,
     task_from_instance_data,
 )
 from benchmarks.harbor.task import (
@@ -689,3 +690,38 @@ def test_max_iterations_reached_detects_error_event() -> None:
 
     assert max_iterations_reached([SimpleNamespace(code="MaxIterationsReached")])
     assert not max_iterations_reached([SimpleNamespace(code="OtherError")])
+
+
+class _FakeBaselineWorkspace:
+    def __init__(self, untracked: str = "go.tar.gz\0sub/build.o\0") -> None:
+        self.untracked = untracked
+        self.commands: list[str] = []
+
+    def execute_command(self, command: str, *, cwd: str | None = None):
+        self.commands.append(command)
+        if "git ls-files --others --exclude-standard -z" in command:
+            if ">" in command:
+                return _FakeCommandResult(0, "", "")
+            return _FakeCommandResult(0, self.untracked, "")
+        return _FakeCommandResult(0, "", "")
+
+
+def test_record_baseline_untracked_records_and_writes_manifest() -> None:
+    workspace = _FakeBaselineWorkspace()
+    files = record_baseline_untracked(workspace, "/repo")  # type: ignore[arg-type]
+    assert files == {"go.tar.gz", "sub/build.o"}
+    assert any(
+        "> /tmp/harbor-baseline-untracked.bin" in cmd for cmd in workspace.commands
+    )
+
+
+def test_finalize_git_worktree_excludes_baseline_untracked(tmp_path) -> None:
+    workspace = _FakeFinalizeWorkspace()
+    result = finalize_git_worktree(  # type: ignore[arg-type]
+        workspace, "/repo", tmp_path, baseline_untracked={"go.tar.gz"}
+    )
+    finalize_command = workspace.commands[0][0]
+    assert finalize_command != GIT_FINALIZE
+    assert "xargs -0 git reset" in finalize_command
+    assert "/tmp/harbor-baseline-untracked.bin" in finalize_command
+    assert result["baseline_untracked"] == ["go.tar.gz"]
