@@ -41,7 +41,7 @@ VERIFIER_STATUSES = (
     "unscored",
     "missing",
 )
-AGENT_STATUSES = ("completed", "timeout", "error", "missing")
+AGENT_STATUSES = ("completed", "timeout", "error", "max_iterations", "missing")
 
 
 @dataclass

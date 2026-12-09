@@ -20,7 +20,7 @@ import os
 import time
 import uuid
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from omegaconf import OmegaConf
 from pydantic import Field
@@ -29,6 +29,7 @@ from benchmarks.harbor.run_infer import (
     AGENT_STATUS_COMPLETED,
     AGENT_STATUS_ERROR,
     AGENT_STATUS_TIMEOUT,
+    GIT_FINALIZE,
     AgentPhase,
     HarborEvaluation,
     HarborTask,
@@ -58,12 +59,6 @@ from openhands.sdk.workspace import RemoteWorkspace
 
 
 logger = get_logger(__name__)
-
-_GIT_FINALIZE = (
-    "git add -A && "
-    "git -c user.name='openhands' -c user.email='openhands@all-hands.dev' "
-    "commit --no-verify --allow-empty-message -m 'mini rollout' >/dev/null 2>&1 || true"
-)
 
 
 class HarborMiniEvaluation(HarborEvaluation):
@@ -133,9 +128,20 @@ class HarborMiniEvaluation(HarborEvaluation):
                 f"{(reset.stderr or reset.stdout).strip()[:1000]}"
             )
 
+    def _finalize_before_collect(
+        self,
+        task: HarborTask,
+        workspace: RemoteWorkspace,
+        instance: EvalInstance,
+        trial_dir: str,
+        settings: dict[str, Any],
+    ) -> dict[str, Any]:
+        del task, workspace, instance, trial_dir, settings
+        return {"status": "skipped", "reason": "mini finalizes inside its agent phase"}
+
     def _finalize_repo(self, workspace: RemoteWorkspace, workdir: str) -> None:
         """Commit mini's worktree changes so Harbor collect hooks can diff them."""
-        outcome = workspace.execute_command(_GIT_FINALIZE, cwd=workdir)
+        outcome = workspace.execute_command(GIT_FINALIZE, cwd=workdir)
         if outcome.exit_code != 0:
             logger.debug("git finalize after mini rollout failed: %s", outcome.stderr)
 

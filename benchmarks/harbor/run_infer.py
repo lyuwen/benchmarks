@@ -118,6 +118,38 @@ logger = get_logger(__name__)
 AGENT_STATUS_COMPLETED = "completed"
 AGENT_STATUS_TIMEOUT = "timeout"
 AGENT_STATUS_ERROR = "error"
+AGENT_STATUS_MAX_ITERATIONS = "max_iterations"
+
+# Shared by the OpenHands and mini paths: commit the current worktree so Harbor
+# collect hooks can diff a WIP rollout instead of dropping it.
+GIT_FINALIZE = (
+    "git add -A && "
+    "git -c user.name='openhands' -c user.email='openhands@all-hands.dev' "
+    "commit --no-verify --allow-empty-message -m 'openhands rollout' "
+    ">/dev/null 2>&1 || true"
+)
+
+_OPENHANDS_COMMIT_INSTRUCTION = (
+    "\n\nFinish requirements:\n"
+    "- Before finishing, commit your work in the repository (for example "
+    "`git add -A && git -c user.name=openhands -c user.email=openhands@all-hands.dev "
+    "commit --allow-empty-message -m 'openhands rollout'`).\n"
+    "- When the task is complete, call the finish tool; do not end with a plain "
+    "status message.\n"
+    "- If you are close to the iteration or time budget, stop exploring, commit "
+    "the best work in progress, and call the finish tool immediately."
+)
+_OPENHANDS_FINISH_ONLY_INSTRUCTION = (
+    "\n\nFinish requirement: when the task is complete (or you are close to the "
+    "iteration/time budget), commit any repository changes, stop exploring, and "
+    "call the finish tool; do not end with a plain status message."
+)
+_BUDGET_WARNING_TEXT = (
+    "You are nearing the hard iteration budget. Stop exploring now: commit all "
+    "repository changes (git add -A && git commit with the openhands identity), "
+    "ensure the current best work is saved, and call the finish tool in this "
+    "turn. Do not reply with a plain status message."
+)
 
 DEFAULT_AGENT_PLUGIN_IMAGE = os.getenv("AGENT_PLUGIN_IMAGE", "openhands/agent-plugin")
 DEFAULT_WORKSPACE_MEMORY_LIMIT = os.getenv("HARBOR_WORKSPACE_MEMORY_LIMIT", "14g")
@@ -244,6 +276,80 @@ def dev_sdk_bind_volumes() -> list[str]:
             f"openhands/{package}:ro"
         )
     return volumes
+
+
+def build_agent_instruction(task: HarborTask) -> str:
+    """Add explicit finish/commit guidance to the task instruction."""
+    suffix = (
+        _OPENHANDS_COMMIT_INSTRUCTION
+        if task_base_commit(task) is not None
+        else _OPENHANDS_FINISH_ONLY_INSTRUCTION
+    )
+    return f"{task.instruction.rstrip()}{suffix}"
+
+
+def finalize_git_worktree(
+    workspace: Any, workdir: str, trial_dir: str | Path
+) -> dict[str, Any]:
+    """Commit remaining worktree changes and dump git status into the trial.
+
+    Runs before Harbor's collect hooks so a WIP/max-iteration rollout still has
+    a committed diff for the verifier. Never raises: a missing git repo or a
+    dead workspace is recorded in the status file/result instead of losing the
+    trial.
+    """
+    result: dict[str, Any] = {
+        "status": "skipped",
+        "reason": "no declared base commit",
+        "status_path": None,
+    }
+    try:
+        finalized = workspace.execute_command(GIT_FINALIZE, cwd=workdir)
+        result["exit_code"] = finalized.exit_code
+        result["stdout"] = (finalized.stdout or "").strip()[-2000:]
+        result["stderr"] = (finalized.stderr or "").strip()[-2000:]
+        result["status"] = "finalized" if finalized.exit_code == 0 else "failed"
+        status = workspace.execute_command(
+            "git status --porcelain=v2 --branch; "
+            "echo '--- HEAD ---'; git log -1 --oneline; "
+            "echo '--- diff stat ---'; git diff --stat HEAD~1 2>/dev/null || true",
+            cwd=workdir,
+        )
+        result["status_exit_code"] = status.exit_code
+        text = (
+            "=== git finalize ===\n"
+            f"exit={finalized.exit_code}\n"
+            f"stdout:\n{finalized.stdout or ''}\n"
+            f"stderr:\n{finalized.stderr or ''}\n"
+            "=== git status ===\n"
+            f"exit={status.exit_code}\n"
+            f"stdout:\n{status.stdout or ''}\n"
+            f"stderr:\n{status.stderr or ''}\n"
+        )
+    except Exception as exc:  # keep grading even if finalize fails
+        result["status"] = "error"
+        result["error"] = f"{type(exc).__name__}: {exc}"
+        text = f"=== git finalize ERROR ===\n{result['error']}\n"
+
+    try:
+        path = Path(trial_dir) / "git-status.txt"
+        path.write_text(text, encoding="utf-8")
+        result["status_path"] = str(path)
+    except Exception as exc:
+        result["status_path_error"] = f"{type(exc).__name__}: {exc}"
+    return result
+
+
+def max_iterations_reached(events: list[Any]) -> bool:
+    """Whether the OpenHands run ended on the MaxIterationsReached error."""
+    for event in events:
+        code = getattr(event, "code", None)
+        if code == "MaxIterationsReached":
+            return True
+        detail = str(getattr(event, "detail", "") or "")
+        if "maximum iterations" in detail.lower():
+            return True
+    return False
 
 
 def _sanitize_built_image_name(task_id: str, fingerprint: str) -> str:
@@ -850,6 +956,23 @@ class HarborEvaluation(Evaluation):
             return self.verifier_timeout_override
         return task.config.verifier.timeout_sec
 
+    def _finalize_before_collect(
+        self,
+        task: HarborTask,
+        workspace: RemoteWorkspace,
+        instance: EvalInstance,
+        trial_dir: str,
+        settings: dict[str, Any],
+    ) -> dict[str, Any]:
+        """OpenHands path: commit WIP and record git status before collect."""
+        del instance
+        if task_base_commit(task) is None:
+            return {"status": "skipped", "reason": "no declared base commit"}
+        workdir = str(
+            settings.get("workdir") or getattr(workspace, "working_dir", "/") or "/"
+        )
+        return finalize_git_worktree(workspace, workdir, trial_dir)
+
     def evaluate_instance(
         self, instance: EvalInstance, workspace: RemoteWorkspace
     ) -> EvalOutput:
@@ -860,13 +983,19 @@ class HarborEvaluation(Evaluation):
         settings = dict(self._trial_settings.get(instance.id, {}))
         assert isinstance(workspace, HarborDockerWorkspace)
 
-        instruction = task.instruction
+        instruction = build_agent_instruction(task)
         phase = self._run_agent_phase(task, workspace, instance, trial_dir)
         events = phase.events
         messages = phase.messages
         trajectories = phase.trajectories
         tools_list = phase.tools
         metrics = phase.metrics
+
+        # A WIP or max-iteration rollout still needs a committed diff for the
+        # collect hooks/verifier; OpenHands subclasses may skip this hook.
+        git_finalize = self._finalize_before_collect(
+            task, workspace, instance, trial_dir, settings
+        )
 
         # Harbor order: collect hooks -> artifacts -> (stop agent) -> verifier.
         collect_hooks = run_collect_hooks(
@@ -917,6 +1046,7 @@ class HarborEvaluation(Evaluation):
                 "error": phase.error,
                 "duration_sec": round(phase.duration_sec, 3),
                 "timeout_sec": phase.timeout_sec,
+                "git_finalize": git_finalize,
             },
             "collect": collect_hooks,
             "artifacts": artifacts,
@@ -964,6 +1094,7 @@ class HarborEvaluation(Evaluation):
             "trajectories": trajectories,
         }
         history_dump.update(phase.history_extra)
+        history_dump["git_finalize"] = git_finalize
         pruning = pruning_metadata(resolve_pruning_config(events))
         if pruning is not None:
             history_dump["pruning"] = pruning
@@ -1001,7 +1132,7 @@ class HarborEvaluation(Evaluation):
         record-writing pipeline in :meth:`evaluate_instance`.
         """
         del trial_dir  # OpenHands needs no trial-scoped state here
-        instruction = task.instruction
+        instruction = build_agent_instruction(task)
         agent_started = time.monotonic()
         agent_status = AGENT_STATUS_COMPLETED
         agent_error: str | None = None
@@ -1046,10 +1177,18 @@ class HarborEvaluation(Evaluation):
                     if self.smart_fake_user
                     else run_conversation_with_fake_user_response
                 )
+                max_iterations = self.metadata.max_iterations
+                budget_warning_after = (
+                    max(1, int(max_iterations * 0.9))
+                    if max_iterations and max_iterations > 1
+                    else None
+                )
                 fake_user_runner(
                     conversation,
                     timeout=self.metadata.conversation_timeout,
                     deadline=deadline,
+                    budget_warning_after=budget_warning_after,
+                    budget_warning=_BUDGET_WARNING_TEXT,
                 )
             except TimeoutError as exc:
                 agent_status = AGENT_STATUS_TIMEOUT
@@ -1077,6 +1216,12 @@ class HarborEvaluation(Evaluation):
         events, messages, trajectories, tools_list, metrics = _export_trajectory(
             conversation
         )
+        if max_iterations_reached(events) and agent_status == AGENT_STATUS_COMPLETED:
+            agent_status = AGENT_STATUS_MAX_ITERATIONS
+            logger.info(
+                "Agent for %s hit the iteration cap; finalizing WIP and grading it",
+                instance.id,
+            )
         _close_conversation(conversation)
         return AgentPhase(
             status=agent_status,

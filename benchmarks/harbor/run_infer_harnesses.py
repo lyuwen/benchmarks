@@ -83,6 +83,17 @@ def _harness_unsupported(task: HarborTask) -> str | None:
 class HarborHarnessEvaluation(HarborEvaluation):
     """Harbor evaluator whose per-instance agent loop is a blackbox harness."""
 
+    def _finalize_before_collect(
+        self,
+        task: HarborTask,
+        workspace: RemoteWorkspace,
+        instance: EvalInstance,
+        trial_dir: str,
+        settings: dict[str, Any],
+    ) -> dict[str, Any]:
+        del task, workspace, instance, trial_dir, settings
+        return {"status": "skipped", "reason": "harness runner owns finalization"}
+
     harness_config: HarnessConfig = Field(default_factory=HarnessConfig)
 
     def _capture_conversation_archive(

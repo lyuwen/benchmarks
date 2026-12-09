@@ -14,13 +14,17 @@ import pytest
 
 from benchmarks.harbor.run_infer import (
     AGENT_STATUS_TIMEOUT,
+    GIT_FINALIZE,
     HarborEvaluation,
     _relative_to_run_dir,
     _stop_agent_execution,
     agent_tools,
+    build_agent_instruction,
     build_parser,
     dev_sdk_bind_volumes,
     effective_terminal_type,
+    finalize_git_worktree,
+    max_iterations_reached,
     task_from_instance_data,
 )
 from benchmarks.harbor.task import (
@@ -628,3 +632,60 @@ def test_effective_terminal_type_avoids_tmux_on_musl_plugin() -> None:
     assert effective_terminal_type("auto", musl_plugin=False) == "auto"
     assert effective_terminal_type("tmux", musl_plugin=True) == "tmux"
     assert effective_terminal_type("subprocess", musl_plugin=True) == "subprocess"
+
+
+class _FakeCommandResult:
+    def __init__(self, exit_code: int = 0, stdout: str = "", stderr: str = "") -> None:
+        self.exit_code = exit_code
+        self.stdout = stdout
+        self.stderr = stderr
+
+
+class _FakeFinalizeWorkspace:
+    def __init__(self) -> None:
+        self.commands: list[tuple[str, str | None]] = []
+
+    def execute_command(self, command: str, *, cwd: str | None = None):
+        self.commands.append((command, cwd))
+        if command == GIT_FINALIZE:
+            return _FakeCommandResult(0, "committed", "")
+        return _FakeCommandResult(0, "## main\n M file.py", "")
+
+
+def test_build_agent_instruction_includes_commit_and_finish() -> None:
+    from types import SimpleNamespace
+
+    task = SimpleNamespace(
+        instruction="Fix the bug",
+        config=SimpleNamespace(metadata={"base_commit": "abc123"}),
+    )
+    instruction = build_agent_instruction(task)  # type: ignore[arg-type]
+    assert instruction.startswith("Fix the bug")
+    assert "commit your work" in instruction.lower()
+    assert "call the finish tool" in instruction.lower()
+
+    no_base = SimpleNamespace(
+        instruction="Fix the bug", config=SimpleNamespace(metadata={})
+    )
+    instruction = build_agent_instruction(no_base)  # type: ignore[arg-type]
+    assert "commit your work" not in instruction.lower()
+    assert "call the finish tool" in instruction.lower()
+
+
+def test_finalize_git_worktree_commits_and_dumps_status(tmp_path) -> None:
+    workspace = _FakeFinalizeWorkspace()
+    result = finalize_git_worktree(workspace, "/repo", tmp_path)  # type: ignore[arg-type]
+    assert result["status"] == "finalized"
+    assert workspace.commands[0] == (GIT_FINALIZE, "/repo")
+    status_file = tmp_path / "git-status.txt"
+    assert status_file.is_file()
+    assert "=== git status ===" in status_file.read_text()
+    assert "## main" in status_file.read_text()
+    assert result["status_path"] == str(status_file)
+
+
+def test_max_iterations_reached_detects_error_event() -> None:
+    from types import SimpleNamespace
+
+    assert max_iterations_reached([SimpleNamespace(code="MaxIterationsReached")])
+    assert not max_iterations_reached([SimpleNamespace(code="OtherError")])
