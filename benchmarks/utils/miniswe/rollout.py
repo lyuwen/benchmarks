@@ -17,7 +17,7 @@ from __future__ import annotations
 import json
 import os
 import time
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -93,6 +93,22 @@ class MiniRolloutSettings(BaseModel):
             "stored transcript keeps raw_output."
         ),
     )
+    condenser: Literal["none", "replay"] = Field(
+        default="none",
+        description=(
+            "Request-view context condenser: 'replay' summarizes a token-budgeted "
+            "forgotten span by replaying its real messages (SDK/DSH replay "
+            "condenser semantics); 'none' keeps the existing behavior."
+        ),
+    )
+    condenser_config: dict[str, Any] | None = Field(
+        default=None,
+        description=(
+            "Replay condenser options (threshold_ratio, max_tokens, retain_ratio, "
+            "retain_tokens, keep_first, max_event_chars, compaction_retries, "
+            "checkpoint_framing, context_window_tokens)."
+        ),
+    )
     trace_path: str | None = Field(
         default=None, description="Path of the redacted native mini trace"
     )
@@ -139,6 +155,20 @@ class MiniRolloutResult(BaseModel):
             "Pruning policy applied to model requests for this rollout "
             "({'enabled': True, 'threshold_chars': ..., ...}); the stored "
             "transcript keeps full raw_output."
+        ),
+    )
+    condenser: dict[str, Any] | None = Field(
+        default=None,
+        description=(
+            "Replay condenser provenance (config, compactions, threshold, final "
+            "checkpoint/cutoff); None when no condenser was active."
+        ),
+    )
+    model_view_messages: list[dict[str, Any]] | None = Field(
+        default=None,
+        description=(
+            "Last model-facing request view when a condenser was active; None "
+            "means the stored transcript is the model view."
         ),
     )
 
@@ -222,6 +252,31 @@ def run_mini_rollout(
             prune_config,
         )
 
+    condensing_model = None
+    if settings.condenser == "replay":
+        from benchmarks.utils.miniswe.condenser import (
+            CondensingMiniModel,
+            MiniReplayCondenser,
+            build_litellm_summarizer,
+            resolve_replay_config,
+        )
+
+        condenser_config = resolve_replay_config(
+            settings.condenser_config,
+            context_window_tokens=getattr(llm, "max_input_tokens", None),
+        )
+        condensing_model = CondensingMiniModel(
+            model,
+            MiniReplayCondenser(
+                condenser_config,
+                build_litellm_summarizer(
+                    llm=llm,
+                    timeout=settings.timeout_seconds,
+                ),
+            ),
+        )
+        model = condensing_model
+
     progress = MiniProgress(
         path=settings.progress_path,
         console=settings.progress_console,
@@ -297,6 +352,12 @@ def run_mini_rollout(
                 }
                 if prune_config is not None
                 else {"enabled": False}
+            ),
+            condenser=(
+                condensing_model.report if condensing_model is not None else None
+            ),
+            model_view_messages=(
+                condensing_model.model_view if condensing_model is not None else None
             ),
         )
         _write_trace(

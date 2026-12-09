@@ -257,3 +257,47 @@ wired. To adopt another task, mirror the three pieces below:
 uv run pytest benchmarks/utils/test_trajectory.py benchmarks/utils/test_condenser.py \
     tests/test_fake_user_response.py
 ```
+
+
+## mini-swe-agent replay condenser
+
+The mini-swe-agent entry points (`*_infer_miniswe.py`, including
+`harbor-infer-miniswe`) support the same replay-style condensation without
+touching the pinned `minisweagent` package. The condenser is a model wrapper:
+only the **request view** is condensed; the agent's transcript (and the raw
+trace) keep every message.
+
+```bash
+uv run harbor-infer-miniswe ... \
+    --mini-condenser replay \
+    --mini-condenser-config '{"threshold_ratio": 0.8, "retain_ratio": 0.16}'
+```
+
+Or with an absolute trigger (`retain_tokens` replaces the default
+`retain_ratio`, so `retain_ratio: null` is optional for the CLI helper):
+
+```bash
+--mini-condenser replay \
+--mini-condenser-config '{"max_tokens": 100000, "retain_tokens": 20000}'
+```
+
+The options mirror `ReplaySummarizingCondenser`:
+`threshold_ratio` (of the LLM's `max_input_tokens`), `max_tokens`,
+`retain_ratio`/`retain_tokens` (mutually exclusive), `keep_first`,
+`max_event_chars`, `compaction_retries`, `checkpoint_framing`, and an explicit
+`context_window_tokens`. At least one pressure source is required: set
+`max_input_tokens` in the LLM config, or pass `max_tokens`/
+`context_window_tokens` in the config.
+
+Semantics:
+
+- the forgotten span is summarized by replaying its real messages (tool calls,
+  arguments and outputs included) with the SDK/DSH compaction prompt;
+- the summary is framed with `CHECKPOINT_PREAMBLE` and
+  `<compacted-summary>`, and rejected if it does not shrink the span;
+- pinned front messages and the newest retained tail are kept verbatim, and
+  tool-call/tool-result pairs are never split;
+- condensation provenance is written to `miniswe.condenser` in the history
+  (config, per-compaction token counts, cutoff, final checkpoint), and the
+  final model-facing view is used for `trajectories`, while `messages` remains
+  the full transcript.

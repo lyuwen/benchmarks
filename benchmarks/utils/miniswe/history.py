@@ -1,15 +1,17 @@
 """Normalize mini-swe-agent transcripts into the benchmark history contract.
 
 The history contract is documented in ``docs/condenser-wiring.md`` and produced
-for OpenHands runs by ``benchmarks/utils/trajectory.py``. mini has no event log
-and no condenser, so the mapping is simpler:
+for OpenHands runs by ``benchmarks/utils/trajectory.py``. mini has no event log;
+its optional replay condenser changes only the model request view, so the
+mapping is simpler:
 
 - ``messages``: the chat transcript in order, with assistant tool calls, their
   ids, matching tool results and reasoning content preserved. mini's internal
   ``role="exit"`` records are diagnostics and stay in the raw trace only.
 - ``trajectories``: one ``type: trajectory`` segment holding the exact message
-  list the model saw (for mini, identical to ``messages`` because nothing is
-  pruned or compacted).
+  list the model saw. When ``model_view_messages`` is supplied (replay
+  condenser active), the final condensed request view is used; the raw
+  transcript stays under ``messages``.
 - ``pruning`` is never emitted: mini does not prune the model view.
 
 Content is encoded the way the OpenHands exporter encodes it for tool-calling
@@ -110,6 +112,7 @@ def build_history_dump(
     messages: Sequence[dict[str, Any]],
     tools: Sequence[dict[str, Any]],
     git_patch: str,
+    model_view_messages: Sequence[dict[str, Any]] | None = None,
     evaluation: Any = None,
     include_evaluation: bool = False,
     miniswe: dict[str, Any] | None = None,
@@ -124,6 +127,9 @@ def build_history_dump(
             is configured the key is omitted, matching the OpenHands runners.
     """
     normalized = normalize_messages(messages)
+    trajectory_messages = (
+        list(model_view_messages) if model_view_messages is not None else list(messages)
+    )
     dump: dict[str, Any] = {
         "instance_id": instance_id,
         "messages": normalized,
@@ -136,7 +142,7 @@ def build_history_dump(
     if include_evaluation:
         dump["evaluation"] = evaluation
     dump["trajectories"] = [
-        {"type": TRAJECTORY, "messages": normalize_messages(messages)}
+        {"type": TRAJECTORY, "messages": normalize_messages(trajectory_messages)}
     ]
     if miniswe is not None:
         dump["miniswe"] = dict(miniswe)

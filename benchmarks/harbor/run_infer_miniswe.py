@@ -79,6 +79,22 @@ class HarborMiniEvaluation(HarborEvaluation):
             "environment already"
         ),
     )
+
+    mini_condenser: Literal["none", "replay"] = Field(
+        default="none",
+        description=(
+            "Request-view context condenser: 'replay' summarizes a "
+            "token-budgeted forgotten span by replaying its real "
+            "messages; 'none' keeps the existing behavior."
+        ),
+    )
+    mini_condenser_config: dict[str, Any] | None = Field(
+        default=None,
+        description=(
+            "Replay condenser options (threshold_ratio, max_tokens, "
+            "retain_ratio, retain_tokens, keep_first, ...)."
+        ),
+    )
     mini_progress: Literal["console", "file", "none"] = Field(
         default="console",
         description=(
@@ -181,6 +197,8 @@ class HarborMiniEvaluation(HarborEvaluation):
             timeout_seconds=int(timeout) if timeout else None,
             command_timeout=self.mini_command_timeout,
             bash_env_file=resolve_bash_env_file(self.mini_bash_env_file),
+            condenser=self.mini_condenser,
+            condenser_config=self.mini_condenser_config,
             context_budget_tokens=resolve_context_budget(self.metadata.llm),
             tool_result_pruning=self.mini_tool_result_pruning,
             trace_path=trace_path,
@@ -225,6 +243,8 @@ class HarborMiniEvaluation(HarborEvaluation):
                 else {},
                 "trace_path": rollout.trace_path,
                 "tool_result_pruning": rollout.tool_result_pruning,
+                "condenser": getattr(rollout, "condenser", None),
+                "model_view_messages": getattr(rollout, "model_view_messages", None),
                 "submission_bytes": len(rollout.submission),
             },
             "git_patch": rollout.submission,
@@ -350,6 +370,8 @@ def main() -> None:
         mini_cost_limit=args.mini_cost_limit,
         mini_command_timeout=args.mini_command_timeout,
         mini_bash_env_file=resolve_bash_env_file(args.mini_bash_env_file),
+        mini_condenser=args.mini_condenser,
+        mini_condenser_config=args.mini_condenser_config,
         mini_progress=args.mini_progress,
         mini_tool_result_pruning=(
             None

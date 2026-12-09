@@ -16,7 +16,7 @@ Usage:
 import os
 import uuid
 from pathlib import Path
-from typing import List, Literal, Optional
+from typing import Any, List, Literal, Optional
 
 from omegaconf import OmegaConf
 from pydantic import Field
@@ -75,6 +75,22 @@ class Z021DataMiniEvaluation(Z021DataEvaluation):
             "Optional rc file exported as BASH_ENV for non-login bash. Off by "
             "default: agent-server images already put the task environment on "
             "PATH and /root/.bashrc is unreadable to the non-root agent user"
+        ),
+    )
+
+    mini_condenser: Literal["none", "replay"] = Field(
+        default="none",
+        description=(
+            "Request-view context condenser: 'replay' summarizes a "
+            "token-budgeted forgotten span by replaying its real "
+            "messages; 'none' keeps the existing behavior."
+        ),
+    )
+    mini_condenser_config: dict[str, Any] | None = Field(
+        default=None,
+        description=(
+            "Replay condenser options (threshold_ratio, max_tokens, "
+            "retain_ratio, retain_tokens, keep_first, ...)."
         ),
     )
     mini_progress: Literal["console", "file", "none"] = Field(
@@ -137,6 +153,8 @@ class Z021DataMiniEvaluation(Z021DataEvaluation):
             timeout_seconds=self.metadata.conversation_timeout,
             command_timeout=self.mini_command_timeout,
             bash_env_file=self.mini_bash_env_file or None,
+            condenser=self.mini_condenser,
+            condenser_config=self.mini_condenser_config,
             trace_path=trace_path,
             progress_path=mini_progress_path(
                 self.mini_progress, self.metadata.eval_output_dir, instance.id
@@ -181,6 +199,7 @@ class Z021DataMiniEvaluation(Z021DataEvaluation):
             temperature=rollout.model.temperature,
             top_p=rollout.model.top_p,
             messages=rollout.messages,
+            model_view_messages=getattr(rollout, "model_view_messages", None),
             tools=rollout.tools,
             git_patch=git_patch,
             evaluation=evaluation_result,
@@ -191,6 +210,7 @@ class Z021DataMiniEvaluation(Z021DataEvaluation):
                 "cost": rollout.cost,
                 "duration_seconds": rollout.duration_seconds,
                 "trace_path": trace_path,
+                "condenser": getattr(rollout, "condenser", None),
                 "patch_applies_cleanly": patch_applies,
                 "step_limit": self.metadata.max_iterations,
                 "command_timeout": self.mini_command_timeout,
@@ -312,6 +332,8 @@ def main() -> None:
         mini_cost_limit=args.mini_cost_limit,
         mini_command_timeout=args.mini_command_timeout,
         mini_bash_env_file=resolve_bash_env_file(args.mini_bash_env_file),
+        mini_condenser=args.mini_condenser,
+        mini_condenser_config=args.mini_condenser_config,
         mini_progress=args.mini_progress,
     )
 

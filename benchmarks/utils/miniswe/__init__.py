@@ -9,6 +9,8 @@ loop on top of the workspace the benchmark already provisioned:
 - :mod:`.rollout` runs ``DefaultAgent`` for one attempt and returns a normalized
   result, writing the redacted native trace.
 - :mod:`.history`` maps mini's transcript onto the ``*.history.json`` contract.
+- :mod:`.condenser` optionally condenses old requests by replaying their real
+  messages (SDK/DSH replay-condenser semantics); the transcript is untouched.
 - :mod:`.submission` validates the submitted patch against the task baseline.
 
 ``mini-swe-agent`` is optional: it is imported lazily so every other benchmark
@@ -27,6 +29,13 @@ from benchmarks.utils.miniswe.cli import (
     mini_progress_path,
     resolve_bash_env_file,
     validate_mini_args,
+)
+from benchmarks.utils.miniswe.condenser import (
+    CondensingMiniModel,
+    MiniReplayCondenser,
+    MiniReplayCondenserConfig,
+    SummaryResult,
+    resolve_replay_config,
 )
 from benchmarks.utils.miniswe.context import (
     DEFAULT_CONTEXT_BUDGET_TOKENS,
@@ -79,6 +88,7 @@ from benchmarks.utils.miniswe.submission import (
 
 __all__ = [
     "BudgetedMiniModel",
+    "CondensingMiniModel",
     "DEFAULT_CONTEXT_BUDGET_TOKENS",
     "DEFAULT_ENV",
     "estimate_prompt_tokens",
@@ -92,6 +102,9 @@ __all__ = [
     "ROLLOUT_ID_HEADERS",
     "SUBMISSION_MARKER",
     "MiniModelSpec",
+    "MiniReplayCondenser",
+    "MiniReplayCondenserConfig",
+    "SummaryResult",
     "LoggingEnvironment",
     "LoggingModel",
     "MiniProgress",
@@ -117,6 +130,7 @@ __all__ = [
     "redact_secrets",
     "require_miniswe",
     "resolve_bash_env_file",
+    "resolve_replay_config",
     "run_mini_rollout",
     "validate_mini_args",
     "write_history",

@@ -78,6 +78,37 @@ def test_rollout_returns_submitted_patch_and_metrics(tmp_path) -> None:
     assert result.metrics.accumulated_cost == pytest.approx(0.002)
 
 
+def test_rollout_can_enable_replay_condenser(tmp_path, monkeypatch) -> None:
+    from benchmarks.utils.miniswe import condenser as condenser_module
+    from benchmarks.utils.miniswe.condenser import SummaryResult
+
+    def fake_summarizer(**kwargs):  # noqa: ANN003, ANN202
+        assert kwargs["llm"] is not None
+
+        def summarize(messages, prompt):  # noqa: ANN001, ANN202
+            return SummaryResult(text="summary", response_id="fake")
+
+        return summarize
+
+    monkeypatch.setattr(condenser_module, "build_litellm_summarizer", fake_summarizer)
+    result = run_mini_rollout(
+        llm=_llm(),
+        workspace=cast(RemoteWorkspace, submission_workspace()),
+        instruction="fix the bug",
+        settings=_settings(
+            tmp_path,
+            condenser="replay",
+            condenser_config={"max_tokens": 1_000_000, "retain_tokens": 5},
+        ),
+        model=ScriptedModel(["ls", f"echo {SUBMISSION_MARKER} && cat /tmp/patch.txt"]),
+        model_spec=_spec(),
+    )
+    assert result.condenser is not None
+    assert result.condenser["kind"] == "replay"
+    assert result.condenser["compactions"] == []
+    assert result.model_view_messages is not None
+
+
 def test_rollout_trace_is_saved_and_redacted(tmp_path) -> None:
     trace_path = tmp_path / "traces" / "trace.json"
     run_mini_rollout(
