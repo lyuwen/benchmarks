@@ -171,6 +171,15 @@ class MiniRolloutResult(BaseModel):
             "means the stored transcript is the model view."
         ),
     )
+    trajectories: list[dict[str, Any]] | None = Field(
+        default=None,
+        description=(
+            "OpenHands-style alternating trajectory/compaction entries: each "
+            "continuous model-view segment between compactions is one trajectory, "
+            "followed by the compaction request/response/result. None when no "
+            "condenser was active (history then emits the single full transcript)."
+        ),
+    )
 
 
 def run_mini_rollout(
@@ -358,6 +367,11 @@ def run_mini_rollout(
             ),
             model_view_messages=(
                 condensing_model.model_view if condensing_model is not None else None
+            ),
+            trajectories=(
+                condensing_model.trajectory_entries(messages)
+                if condensing_model is not None
+                else None
             ),
         )
         _write_trace(

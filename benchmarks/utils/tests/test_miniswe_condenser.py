@@ -113,6 +113,25 @@ def test_replay_condenser_compacts_and_frames_checkpoint() -> None:
     assert condenser.report["compactions"]
     assert condenser.report["compactions"][0]["forgotten_messages"] > 0
 
+    entries = condenser.trajectory_entries(messages)
+    assert [entry["type"] for entry in entries] == [
+        "trajectory",
+        "compaction",
+        "trajectory",
+    ]
+    # Each continuous trace is one trajectory; the segment before the
+    # compaction is the full pre-compaction model view.
+    assert entries[0]["messages"] == messages
+    compaction = entries[1]
+    assert compaction["trigger"] == "pressure"
+    assert compaction["response"]["content"] == "summary"
+    assert (
+        compaction["request"][-1]["content"]
+        .lower()
+        .startswith("you are now acting as a compaction engine")
+    )
+    assert entries[-1]["messages"] == view
+
 
 def test_replay_condenser_noop_below_threshold() -> None:
     messages = _conversation(bulk=1, turns=1)
@@ -168,6 +187,15 @@ def test_replay_condenser_multiple_compactions_advance_cutoff() -> None:
     assert condenser.cutoff > first_cutoff
     assert second[:2] == messages[:2]
     assert any(message.get("content") == condenser.summary for message in second)
+    entries = condenser.trajectory_entries(messages)
+    # Alternating continuous segments and compaction records; one segment per
+    # inter-compaction trace, closing with the final model view.
+    assert entries[0]["type"] == "trajectory"
+    assert entries[-1]["type"] == "trajectory"
+    assert len(entries) % 2 == 1
+    assert all(entry["type"] == "trajectory" for entry in entries[0::2])
+    assert all(entry["type"] == "compaction" for entry in entries[1::2])
+    assert len(condenser.report["compactions"]) == (len(entries) - 1) // 2
 
 
 def test_replay_condenser_rejects_non_shrinking_summary() -> None:
@@ -248,6 +276,37 @@ def test_history_uses_model_view_for_trajectories() -> None:
         tools=[],
         git_patch="",
     )
-    assert len(dump["messages"]) == 3  # function_call_output is not a chat role
+    assert len(dump["messages"]) == 4  # tool outputs are normalized to role=tool
     trajectory = dump["trajectories"][0]["messages"]
     assert len(trajectory) == 3
+
+
+def test_history_exports_all_trajectory_segments() -> None:
+    messages = _conversation(bulk=600, turns=4)
+    condenser = MiniReplayCondenser(
+        _config(max_tokens=250, retain_tokens=20),
+        lambda m, p: SummaryResult(text="summary"),
+    )
+    condenser.prepare(messages)
+    entries = condenser.trajectory_entries(messages)
+    dump = build_history_dump(
+        instance_id="i",
+        model="m",
+        temperature=None,
+        top_p=None,
+        messages=messages,
+        trajectories=entries,
+        tools=[],
+        git_patch="",
+    )
+    kinds = [entry["type"] for entry in dump["trajectories"]]
+    assert kinds == ["trajectory", "compaction", "trajectory"]
+    # Raw transcript keeps everything, while each segment is a continuous
+    # model view ending at its compaction boundary / the final request.
+    assert len(dump["messages"]) == len(messages)
+    assert all(
+        isinstance(entry["messages"], list)
+        for entry in dump["trajectories"]
+        if entry["type"] == "trajectory"
+    )
+    assert dump["trajectories"][1]["result"]["forgotten_messages"] > 0

@@ -298,6 +298,9 @@ Semantics:
 - pinned front messages and the newest retained tail are kept verbatim, and
   tool-call/tool-result pairs are never split;
 - condensation provenance is written to `miniswe.condenser` in the history
-  (config, per-compaction token counts, cutoff, final checkpoint), and the
-  final model-facing view is used for `trajectories`, while `messages` remains
-  the full transcript.
+  (config, per-compaction token counts, cutoff, final checkpoint);
+- `trajectories` follows the OpenHands contract: one `type: trajectory` entry
+  per **continuous model-view segment** (before the first compaction, between
+  compactions, and after the last one), alternating with `type: compaction`
+  entries that carry the summarizer `request`, `response` and `result`.
+  `messages` remains the full raw transcript.

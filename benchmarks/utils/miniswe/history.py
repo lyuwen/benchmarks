@@ -8,10 +8,11 @@ mapping is simpler:
 - ``messages``: the chat transcript in order, with assistant tool calls, their
   ids, matching tool results and reasoning content preserved. mini's internal
   ``role="exit"`` records are diagnostics and stay in the raw trace only.
-- ``trajectories``: one ``type: trajectory`` segment holding the exact message
-  list the model saw. When ``model_view_messages`` is supplied (replay
-  condenser active), the final condensed request view is used; the raw
-  transcript stays under ``messages``.
+- ``trajectories``: OpenHands-style alternating entries. With a replay
+  condenser each continuous model-view trace is one ``type: trajectory``
+  segment (pre-compaction segment, compaction record, post-compaction segment,
+  ..., final segment); without a condenser it is a single trajectory built from
+  the full transcript. Raw messages stay under ``messages``.
 - ``pruning`` is never emitted: mini does not prune the model view.
 
 Content is encoded the way the OpenHands exporter encodes it for tool-calling
@@ -31,6 +32,7 @@ from openhands.sdk import get_logger
 logger = get_logger(__name__)
 
 TRAJECTORY = "trajectory"
+COMPACTION = "compaction"
 CHAT_ROLES = frozenset({"system", "user", "assistant", "tool"})
 TOOL_NAME = "bash"
 """mini-swe-agent v2 exposes exactly one tool, always named ``bash``."""
@@ -64,6 +66,13 @@ def normalize_messages(messages: Sequence[dict[str, Any]]) -> list[dict[str, Any
     for message in messages:
         if not isinstance(message, dict):
             continue
+        if message.get("type") == "function_call_output":
+            message = {
+                "role": "tool",
+                "tool_call_id": message.get("call_id"),
+                "content": message.get("output", ""),
+                "name": TOOL_NAME,
+            }
         role = message.get("role")
         if role not in CHAT_ROLES:
             continue
@@ -99,8 +108,45 @@ def normalize_messages(messages: Sequence[dict[str, Any]]) -> list[dict[str, Any
 
 
 def build_trajectories(messages: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Return the single model-facing trajectory segment."""
+    """Return the single model-facing trajectory segment (no compaction)."""
     return [{"type": TRAJECTORY, "messages": normalize_messages(messages)}]
+
+
+def normalize_export_trajectories(
+    entries: Sequence[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Normalize mini's alternating trajectory/compaction entries.
+
+    Each ``trajectory`` entry is one continuous model-view segment; compaction
+    entries keep their trigger metadata and carry normalized summarizer
+    request/response chat messages.
+    """
+    normalized: list[dict[str, Any]] = []
+    for entry in entries:
+        kind = entry.get("type")
+        if kind == TRAJECTORY:
+            normalized.append(
+                {
+                    "type": TRAJECTORY,
+                    "messages": normalize_messages(entry.get("messages") or []),
+                }
+            )
+        elif kind == COMPACTION:
+            response = entry.get("response")
+            normalized.append(
+                {
+                    **entry,
+                    "request": normalize_messages(entry.get("request") or [])
+                    if entry.get("request") is not None
+                    else None,
+                    "response": normalize_messages([response])[0]
+                    if isinstance(response, dict)
+                    else None,
+                }
+            )
+        else:
+            normalized.append(dict(entry))
+    return normalized
 
 
 def build_history_dump(
@@ -113,6 +159,7 @@ def build_history_dump(
     tools: Sequence[dict[str, Any]],
     git_patch: str,
     model_view_messages: Sequence[dict[str, Any]] | None = None,
+    trajectories: Sequence[dict[str, Any]] | None = None,
     evaluation: Any = None,
     include_evaluation: bool = False,
     miniswe: dict[str, Any] | None = None,
@@ -141,9 +188,12 @@ def build_history_dump(
     }
     if include_evaluation:
         dump["evaluation"] = evaluation
-    dump["trajectories"] = [
-        {"type": TRAJECTORY, "messages": normalize_messages(trajectory_messages)}
-    ]
+    if trajectories is not None:
+        dump["trajectories"] = normalize_export_trajectories(trajectories)
+    else:
+        dump["trajectories"] = [
+            {"type": TRAJECTORY, "messages": normalize_messages(trajectory_messages)}
+        ]
     if miniswe is not None:
         dump["miniswe"] = dict(miniswe)
     return dump

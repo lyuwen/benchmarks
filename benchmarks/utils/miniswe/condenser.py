@@ -240,6 +240,8 @@ class MiniReplayCondenser:
         self._cutoff: int | None = None
         self._last_view: list[dict[str, Any]] | None = None
         self.stats: list[dict[str, Any]] = []
+        self._segments: list[list[dict[str, Any]]] = []
+        self._compaction_entries: list[dict[str, Any]] = []
 
     # -- public API --------------------------------------------------------
 
@@ -262,6 +264,7 @@ class MiniReplayCondenser:
             "config": self.config.model_dump(),
             "threshold_tokens": self.config.pressure_tokens(),
             "compactions": list(self.stats),
+            "trajectory_segments": len(self._segments) + 1,
             "checkpoint": self._summary,
             "cutoff": self._cutoff,
         }
@@ -309,6 +312,7 @@ class MiniReplayCondenser:
         self, messages: Sequence[dict[str, Any]], view: list[dict[str, Any]]
     ) -> list[dict[str, Any]]:
         raw_messages = list(messages)
+        before_view = list(view)
         keep_first = self.config.keep_first
         threshold = self.config.pressure_tokens()
         assert threshold is not None
@@ -346,18 +350,40 @@ class MiniReplayCondenser:
                 self._summary = framed
                 self._cutoff = new_cutoff
                 compacted = self.view(raw_messages)
+                result_payload = {
+                    "summary": framed,
+                    "summary_offset": new_cutoff,
+                    "forgotten_messages": len(forgotten),
+                    "forgotten_tokens": forgotten_tokens,
+                    "summary_tokens": summary_tokens,
+                    "llm_response_id": summary_result.response_id,
+                }
                 self.stats.append(
                     {
                         "attempt": attempt,
-                        "forgotten_messages": len(forgotten),
-                        "forgotten_tokens": forgotten_tokens,
-                        "summary_tokens": summary_tokens,
+                        **result_payload,
                         "tokens_before": before_tokens,
                         "tokens_after": self.tokens(compacted),
                         "cutoff": new_cutoff,
-                        "response_id": summary_result.response_id,
                         "prompt_tokens": summary_result.prompt_tokens,
                         "completion_tokens": summary_result.completion_tokens,
+                    }
+                )
+                # OpenHands trajectory contract: the segment that ended at this
+                # compaction, followed by the compaction request/response record.
+                self._segments.append(before_view)
+                self._compaction_entries.append(
+                    {
+                        "type": "compaction",
+                        "trigger": "pressure",
+                        "trigger_events": [],
+                        "request": summarize_messages
+                        + [{"role": "user", "content": self._prompt}],
+                        "response": {
+                            "role": "assistant",
+                            "content": summary_result.text,
+                        },
+                        "result": result_payload,
                     }
                 )
                 logger.info(
@@ -400,6 +426,25 @@ class MiniReplayCondenser:
             return view_end
         return self._cutoff + (view_end - self.config.keep_first - 1)
 
+    def trajectory_entries(
+        self, messages: Sequence[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """Return alternating trajectory/compaction export entries.
+
+        A trajectory entry holds the accumulated model view at the end of a
+        segment; compaction entries carry the summarizer request, response and
+        result. The final entry is the model view after the last compaction and
+        includes the last response/observation.
+        """
+        entries: list[dict[str, Any]] = []
+        for segment, compaction in zip(
+            self._segments, self._compaction_entries, strict=True
+        ):
+            entries.append({"type": "trajectory", "messages": list(segment)})
+            entries.append(compaction)
+        entries.append({"type": "trajectory", "messages": self.view(messages)})
+        return entries
+
 
 class CondensingMiniModel:
     """mini model proxy that applies replay condensation to each request."""
@@ -419,6 +464,11 @@ class CondensingMiniModel:
     @property
     def model_view(self) -> list[dict[str, Any]] | None:
         return self._condenser.last_view
+
+    def trajectory_entries(
+        self, messages: Sequence[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        return self._condenser.trajectory_entries(messages)
 
     def query(self, messages: list[dict[str, Any]], **kwargs: Any) -> Any:
         return self._model.query(self._condenser.prepare(messages), **kwargs)

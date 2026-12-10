@@ -107,6 +107,8 @@ def test_rollout_can_enable_replay_condenser(tmp_path, monkeypatch) -> None:
     assert result.condenser["kind"] == "replay"
     assert result.condenser["compactions"] == []
     assert result.model_view_messages is not None
+    assert result.trajectories is not None
+    assert [entry["type"] for entry in result.trajectories] == ["trajectory"]
 
 
 def test_rollout_trace_is_saved_and_redacted(tmp_path) -> None:

@@ -190,6 +190,7 @@ class ScaleSWEMiniEvaluation(ScaleSWEEvaluation):
             top_p=rollout.model.top_p,
             messages=rollout.messages,
             model_view_messages=getattr(rollout, "model_view_messages", None),
+            trajectories=getattr(rollout, "trajectories", None),
             tools=rollout.tools,
             git_patch=git_patch,
             evaluation=evaluation_result,

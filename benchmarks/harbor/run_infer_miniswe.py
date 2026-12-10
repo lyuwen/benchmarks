@@ -261,7 +261,7 @@ class HarborMiniEvaluation(HarborEvaluation):
             error=error,
             duration_sec=duration,
             messages=rollout.messages,
-            trajectories=[],
+            trajectories=getattr(rollout, "trajectories", None) or [],
             tools=rollout.tools,
             metrics=rollout.metrics,
             timeout_sec=timeout,
