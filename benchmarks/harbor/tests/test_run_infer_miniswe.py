@@ -143,3 +143,61 @@ def test_mini_parser_has_mini_args() -> None:
     assert args.mini_cost_limit == 1.5
     assert args.tasks_path == "/tmp/tasks"
     assert args.workspace == "docker"
+
+
+def test_mini_uses_baseline_aware_shared_finalization(tmp_path, monkeypatch):
+    import benchmarks.harbor.run_infer as base
+
+    dataset = tmp_path / "dataset"
+    write_task(
+        dataset,
+        "based",
+        task_toml=(
+            'schema_version = "1.3"\n\n'
+            "[metadata]\n"
+            'base_commit_hash = "deadbeef"\n\n'
+            "[environment]\n"
+            'docker_image = "img"\n'
+        ),
+    )
+    evaluator = _mini_evaluation(tmp_path, dataset)
+    evaluator.prepare_instances()
+    task = evaluator._task_set.tasks[0]  # type: ignore[union-attr]
+    instance = EvalInstance(id=task.id, data=task.to_instance_data())
+    settings = {"workdir": "/app"}
+    workspace = SimpleNamespace(
+        working_dir="/app", execute_command=lambda *a, **k: None
+    )
+
+    monkeypatch.setattr(
+        base, "record_baseline_untracked", lambda ws, wd: {"build/out.so"}
+    )
+    assert evaluator._capture_baseline_untracked(
+        task, cast(RemoteWorkspace, workspace), settings
+    ) == {"build/out.so"}
+
+    seen: dict[str, object] = {}
+
+    def fake_finalize(ws, wd, trial_dir, baseline_untracked=None):
+        seen.update(
+            wd=wd,
+            trial_dir=str(trial_dir),
+            baseline=sorted(baseline_untracked or ()),
+        )
+        return {"status": "finalized"}
+
+    monkeypatch.setattr(base, "finalize_git_worktree", fake_finalize)
+    result = evaluator._finalize_before_collect(
+        task,
+        cast(RemoteWorkspace, workspace),
+        instance,
+        str(tmp_path / "trial"),
+        settings,
+        {"build/out.so"},
+    )
+    assert result["status"] == "finalized"
+    assert seen == {
+        "wd": "/app",
+        "trial_dir": str(tmp_path / "trial"),
+        "baseline": ["build/out.so"],
+    }

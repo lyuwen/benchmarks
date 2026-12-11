@@ -256,6 +256,12 @@ def test_collect_patch_filters_baseline_untracked() -> None:
     )
     assert "build/out.so" not in result
     assert "pkg/module.py" in result
+    # The artifact must also be removed from the committed index, otherwise
+    # Harbor's independent base..HEAD collect hook would include it.
+    assert any(
+        "git rm --cached" in command and "build/out.so" in command
+        for command in workspace.calls
+    )
 
 
 def test_collect_patch_reports_stage_failure() -> None:

@@ -665,6 +665,22 @@ def collect_patch(
         raise RuntimeError(
             f"Failed to stage changes in {repo_path}: {add.stderr.strip()[:1000]}"
         )
+    if baseline_untracked:
+        # ``git add -A`` stages image build artifacts too. Remove them from the
+        # index before committing: the Harbor collect hooks diff ``base..HEAD``
+        # independently and would otherwise carry the artifacts into the
+        # verifier's patch even though the returned patch is filtered.
+        quoted = " ".join(shlex.quote(path) for path in sorted(baseline_untracked))
+        remove = _git(
+            workspace,
+            repo_path,
+            f"git rm --cached --quiet --ignore-unmatch -- {quoted}",
+        )
+        if not remove.ok:
+            raise RuntimeError(
+                "Failed to unstage pre-existing untracked files: "
+                f"{(remove.stderr or remove.stdout).strip()[:1000]}"
+            )
     # The harness may have committed already; a failed commit then only means
     # "nothing to commit" and is expected.
     commit = _git(

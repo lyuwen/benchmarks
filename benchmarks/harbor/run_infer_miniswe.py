@@ -29,7 +29,6 @@ from benchmarks.harbor.run_infer import (
     AGENT_STATUS_COMPLETED,
     AGENT_STATUS_ERROR,
     AGENT_STATUS_TIMEOUT,
-    GIT_FINALIZE,
     AgentPhase,
     HarborEvaluation,
     HarborTask,
@@ -152,8 +151,7 @@ class HarborMiniEvaluation(HarborEvaluation):
     def _capture_baseline_untracked(
         self, task: HarborTask, workspace: RemoteWorkspace, settings: dict[str, Any]
     ) -> set[str]:
-        del task, workspace, settings
-        return set()
+        return super()._capture_baseline_untracked(task, workspace, settings)
 
     def _finalize_before_collect(
         self,
@@ -164,14 +162,14 @@ class HarborMiniEvaluation(HarborEvaluation):
         settings: dict[str, Any],
         baseline_untracked: set[str] | None = None,
     ) -> dict[str, Any]:
-        del task, workspace, instance, trial_dir, settings, baseline_untracked
-        return {"status": "skipped", "reason": "mini finalizes inside its agent phase"}
-
-    def _finalize_repo(self, workspace: RemoteWorkspace, workdir: str) -> None:
-        """Commit mini's worktree changes so Harbor collect hooks can diff them."""
-        outcome = workspace.execute_command(GIT_FINALIZE, cwd=workdir)
-        if outcome.exit_code != 0:
-            logger.debug("git finalize after mini rollout failed: %s", outcome.stderr)
+        return super()._finalize_before_collect(
+            task,
+            workspace,
+            instance,
+            trial_dir,
+            settings,
+            baseline_untracked,
+        )
 
     def _run_agent_phase(
         self,
@@ -233,9 +231,6 @@ class HarborMiniEvaluation(HarborEvaluation):
         else:
             status = AGENT_STATUS_ERROR
             error = f"mini rollout ended with status {rollout.status!r}"
-
-        if base_commit is not None:
-            self._finalize_repo(workspace, workdir)
 
         model_view = getattr(rollout, "model_view_messages", None)
         trajectories = getattr(rollout, "trajectories", None)
