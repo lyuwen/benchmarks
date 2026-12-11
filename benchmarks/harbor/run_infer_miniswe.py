@@ -52,6 +52,10 @@ from benchmarks.utils.miniswe import (
     run_mini_rollout,
     validate_mini_args,
 )
+from benchmarks.utils.miniswe.history import (
+    normalize_export_trajectories,
+    normalize_messages,
+)
 from benchmarks.utils.mirror_config import get_mirror_env_commands
 from benchmarks.utils.models import EvalInstance, EvalMetadata
 from openhands.sdk import LLM, get_logger
@@ -232,6 +236,7 @@ class HarborMiniEvaluation(HarborEvaluation):
         if base_commit is not None:
             self._finalize_repo(workspace, workdir)
 
+        model_view = getattr(rollout, "model_view_messages", None)
         history_extra = {
             "miniswe": {
                 "status": rollout.status,
@@ -244,7 +249,9 @@ class HarborMiniEvaluation(HarborEvaluation):
                 "trace_path": rollout.trace_path,
                 "tool_result_pruning": rollout.tool_result_pruning,
                 "condenser": getattr(rollout, "condenser", None),
-                "model_view_messages": getattr(rollout, "model_view_messages", None),
+                "model_view_messages": (
+                    normalize_messages(model_view) if model_view else None
+                ),
                 "submission_bytes": len(rollout.submission),
             },
             "git_patch": rollout.submission,
@@ -260,8 +267,10 @@ class HarborMiniEvaluation(HarborEvaluation):
             status=status,
             error=error,
             duration_sec=duration,
-            messages=rollout.messages,
-            trajectories=getattr(rollout, "trajectories", None) or [],
+            messages=normalize_messages(rollout.messages),
+            trajectories=normalize_export_trajectories(
+                getattr(rollout, "trajectories", None) or []
+            ),
             tools=rollout.tools,
             metrics=rollout.metrics,
             timeout_sec=timeout,
