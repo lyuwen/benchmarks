@@ -53,6 +53,7 @@ from benchmarks.utils.miniswe import (
     validate_mini_args,
 )
 from benchmarks.utils.miniswe.history import (
+    build_export_messages,
     normalize_export_trajectories,
     normalize_messages,
 )
@@ -237,6 +238,7 @@ class HarborMiniEvaluation(HarborEvaluation):
             self._finalize_repo(workspace, workdir)
 
         model_view = getattr(rollout, "model_view_messages", None)
+        trajectories = getattr(rollout, "trajectories", None)
         history_extra = {
             "miniswe": {
                 "status": rollout.status,
@@ -267,10 +269,12 @@ class HarborMiniEvaluation(HarborEvaluation):
             status=status,
             error=error,
             duration_sec=duration,
-            messages=normalize_messages(rollout.messages),
-            trajectories=normalize_export_trajectories(
-                getattr(rollout, "trajectories", None) or []
+            messages=build_export_messages(
+                rollout.messages,
+                trajectories,
+                with_loss_mask=trajectories is not None,
             ),
+            trajectories=normalize_export_trajectories(trajectories or []),
             tools=rollout.tools,
             metrics=rollout.metrics,
             timeout_sec=timeout,

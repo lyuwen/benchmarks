@@ -301,15 +301,24 @@ def test_history_exports_all_trajectory_segments() -> None:
     )
     kinds = [entry["type"] for entry in dump["trajectories"]]
     assert kinds == ["trajectory", "compaction", "trajectory"]
-    # Raw transcript keeps everything, while each segment is a continuous
-    # model view ending at its compaction boundary / the final request.
-    assert len(dump["messages"]) == len(messages)
+    # Raw transcript keeps everything (plus the OH-style context marker at the
+    # compaction position), while each segment is a continuous model view
+    # ending at its compaction boundary / the final request.
+    assert len(dump["messages"]) == len(messages) + 1
+    assert any(message["role"] == "context" for message in dump["messages"])
+    assert any(
+        message.get("loss_mask") == 1 and message["role"] == "assistant"
+        for message in dump["messages"]
+    )
     assert all(
         isinstance(entry["messages"], list)
         for entry in dump["trajectories"]
         if entry["type"] == "trajectory"
     )
-    assert dump["trajectories"][1]["result"]["forgotten_messages"] > 0
+    result = dump["trajectories"][1]["result"]
+    assert result["forgotten_messages"] > 0
+    assert result["id"] and result["timestamp"] and result["source"]
+    assert result["forgotten_event_ids"]
 
 
 def test_summarizer_failure_falls_back_to_full_view() -> None:

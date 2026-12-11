@@ -302,5 +302,15 @@ Semantics:
 - `trajectories` follows the OpenHands contract: one `type: trajectory` entry
   per **continuous model-view segment** (before the first compaction, between
   compactions, and after the last one), alternating with `type: compaction`
-  entries that carry the summarizer `request`, `response` and `result`.
-  `messages` remains the full raw transcript.
+  entries that carry the summarizer `request`, `response` and `result`;
+  compaction results include OH-style `id`, `timestamp`, `source`,
+  `summary_offset`, `forgotten_event_ids` and `llm_response_id`;
+- `messages` remains the full raw transcript but gets the same OpenHands
+  flat-transcript annotation: a `role="context"`, `kind="Condensation"` marker
+  at each compaction, plus assistant `loss_mask=1` entries (context roles 0)
+  when a condenser is active;
+- the resulting history is directly consumable by the standalone
+  `scripts/extract_trajectories_jsonl.py` flattener (one row per trajectory
+  segment and per compaction), which assigns replayed/duplicate messages
+  `loss_mask=0` and trains only newly generated turns plus the compaction
+  summary.

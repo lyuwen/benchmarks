@@ -24,6 +24,8 @@ untouched; condensation provenance is exposed separately for history export.
 
 from __future__ import annotations
 
+import time
+import uuid
 from typing import Any, Callable, Sequence
 
 from pydantic import BaseModel, Field, model_validator
@@ -242,6 +244,7 @@ class MiniReplayCondenser:
         self.stats: list[dict[str, Any]] = []
         self._segments: list[list[dict[str, Any]]] = []
         self._compaction_entries: list[dict[str, Any]] = []
+        self._checkpoint_id: str | None = None
 
     # -- public API --------------------------------------------------------
 
@@ -352,12 +355,32 @@ class MiniReplayCondenser:
                 if self._cutoff is not None and new_cutoff <= self._cutoff:
                     raise _NoCondensation("compaction did not advance the cutoff")
                 before_tokens = self.tokens(view)
+                old_cutoff = self._cutoff
+                if old_cutoff is None:
+                    forgotten_event_ids = [
+                        f"message:{index}"
+                        for index in range(self.config.keep_first, new_cutoff)
+                    ]
+                else:
+                    forgotten_event_ids = [f"checkpoint:{self._checkpoint_id}"] + [
+                        f"message:{index}" for index in range(old_cutoff, new_cutoff)
+                    ]
+                compaction_id = f"condensation-{uuid.uuid4().hex}"
+                compaction_timestamp = time.strftime(
+                    "%Y-%m-%dT%H:%M:%SZ", time.gmtime()
+                )
                 self._summary = framed
                 self._cutoff = new_cutoff
+                self._checkpoint_id = compaction_id
                 compacted = self.view(raw_messages)
                 result_payload = {
+                    "id": compaction_id,
+                    "kind": "Condensation",
+                    "timestamp": compaction_timestamp,
+                    "source": "mini-replay-condenser",
                     "summary": framed,
                     "summary_offset": new_cutoff,
+                    "forgotten_event_ids": forgotten_event_ids,
                     "forgotten_messages": len(forgotten),
                     "forgotten_tokens": forgotten_tokens,
                     "summary_tokens": summary_tokens,
