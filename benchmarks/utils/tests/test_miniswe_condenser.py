@@ -310,3 +310,17 @@ def test_history_exports_all_trajectory_segments() -> None:
         if entry["type"] == "trajectory"
     )
     assert dump["trajectories"][1]["result"]["forgotten_messages"] > 0
+
+
+def test_summarizer_failure_falls_back_to_full_view() -> None:
+    messages = _conversation()
+
+    def failing_summarize(messages, prompt):  # noqa: ANN001, ANN202
+        raise RuntimeError("provider exploded")
+
+    condenser = MiniReplayCondenser(_config(), failing_summarize)
+    view = condenser.prepare(messages)
+    # A failed summarizer must not fail the rollout: the request falls back to
+    # the uncondensed transcript and no compaction is recorded.
+    assert view == messages
+    assert condenser.report["compactions"] == []

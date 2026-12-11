@@ -329,7 +329,12 @@ class MiniReplayCondenser:
                     _truncate_message(message, self.config.max_event_chars)
                     for message in (view[:keep_first] + forgotten)
                 ]
-                summary_result = self._summarize(summarize_messages, self._prompt)
+                try:
+                    summary_result = self._summarize(summarize_messages, self._prompt)
+                except Exception as exc:
+                    raise _NoCondensation(
+                        f"summarizer call failed: {type(exc).__name__}: {exc}"
+                    ) from exc
                 if not summary_result.text.strip():
                     raise _NoCondensation("summarizer returned an empty checkpoint")
                 framed = _frame_summary(
