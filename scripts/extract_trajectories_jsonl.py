@@ -23,12 +23,15 @@ changes). ``trajectory_type`` and ``trajectory_id`` are root columns;
 serialized ``metadata`` column.
 
 Loss masks: ``trajectory`` rows copy each message's ``loss_mask`` from the
-original ``messages`` transcript (lookup keyed by role/content/tool-call ids,
-default 0). A post-compaction segment re-renders the history the condensation
-preserved, duplicating messages an earlier ``trajectory`` row already emitted;
-those replayed messages are forced to ``loss_mask=0`` so each turn is trained
-once, by the segment that produced it. ``compaction`` rows set ``loss_mask=1``
-only on the last assistant message (the summary) and 0 on everything before it.
+original ``messages`` transcript (lookup keyed by role/content/tool-call ids).
+When the transcript has no annotation for a message, assistants default to
+``loss_mask=1`` and every other role (system/user/tool/context) to ``0``, since
+training code only consumes assistant generations anyway. A post-compaction
+segment re-renders the history the condensation preserved, duplicating messages
+an earlier ``trajectory`` row already emitted; those replayed messages are
+forced to ``loss_mask=0`` so each turn is trained once, by the segment that
+produced it. ``compaction`` rows set ``loss_mask=1`` only on the last assistant
+message (the summary) and 0 on everything before it.
 
 Usage:
     python extract_trajectories_jsonl.py histories.jsonl trajectories.jsonl
@@ -215,7 +218,9 @@ def _apply_trajectory_loss_masks(messages, lookup, seen_keys):
             continue
         key = _message_key(message)
         segment_keys.append(key)
-        message["loss_mask"] = 0 if key in seen_keys else lookup.get(key, 0)
+        # No explicit annotation: train assistants and only assistants.
+        default_mask = 1 if message.get("role") == "assistant" else 0
+        message["loss_mask"] = 0 if key in seen_keys else lookup.get(key, default_mask)
     seen_keys.update(segment_keys)
 
 
@@ -278,6 +283,10 @@ def extract_trajectory_rows(history):
                 continue
             _apply_compaction_loss_masks(messages)
             row["messages"] = messages
+            # The summary response is trained by this compaction row; later
+            # trajectory segments that replay it must not train it again.
+            if isinstance(response, dict):
+                seen_keys.add(_message_key(response))
             row.pop("tools", None)
         else:
             messages = entry.get("messages")

@@ -1,15 +1,18 @@
 """Normalize mini-swe-agent transcripts into the benchmark history contract.
 
 The history contract is documented in ``docs/condenser-wiring.md`` and produced
-for OpenHands runs by ``benchmarks/utils/trajectory.py``. mini has no event log
-and no condenser, so the mapping is simpler:
+for OpenHands runs by ``benchmarks/utils/trajectory.py``. mini has no event log;
+its optional replay condenser changes only the model request view, so the
+mapping is simpler:
 
 - ``messages``: the chat transcript in order, with assistant tool calls, their
   ids, matching tool results and reasoning content preserved. mini's internal
   ``role="exit"`` records are diagnostics and stay in the raw trace only.
-- ``trajectories``: one ``type: trajectory`` segment holding the exact message
-  list the model saw (for mini, identical to ``messages`` because nothing is
-  pruned or compacted).
+- ``trajectories``: OpenHands-style alternating entries. With a replay
+  condenser each continuous model-view trace is one ``type: trajectory``
+  segment (pre-compaction segment, compaction record, post-compaction segment,
+  ..., final segment); without a condenser it is a single trajectory built from
+  the full transcript. Raw messages stay under ``messages``.
 - ``pruning`` is never emitted: mini does not prune the model view.
 
 Content is encoded the way the OpenHands exporter encodes it for tool-calling
@@ -29,6 +32,7 @@ from openhands.sdk import get_logger
 logger = get_logger(__name__)
 
 TRAJECTORY = "trajectory"
+COMPACTION = "compaction"
 CHAT_ROLES = frozenset({"system", "user", "assistant", "tool"})
 TOOL_NAME = "bash"
 """mini-swe-agent v2 exposes exactly one tool, always named ``bash``."""
@@ -56,12 +60,28 @@ def redact_secrets(value: Any, key: str | None = None) -> Any:
     return value
 
 
-def normalize_messages(messages: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Convert mini's raw chat dicts into the exported transcript schema."""
+def normalize_messages(
+    messages: Sequence[dict[str, Any]],
+    *,
+    with_loss_mask: bool = False,
+) -> list[dict[str, Any]]:
+    """Convert mini's raw chat dicts into the exported transcript schema.
+
+    With ``with_loss_mask``, assistant responses are marked trainable (1) and
+    every other role is context (0), matching the OpenHands raw transcript
+    contract consumed by ``scripts/extract_trajectories_jsonl.py``.
+    """
     normalized: list[dict[str, Any]] = []
     for message in messages:
         if not isinstance(message, dict):
             continue
+        if message.get("type") == "function_call_output":
+            message = {
+                "role": "tool",
+                "tool_call_id": message.get("call_id"),
+                "content": message.get("output", ""),
+                "name": TOOL_NAME,
+            }
         role = message.get("role")
         if role not in CHAT_ROLES:
             continue
@@ -92,13 +112,119 @@ def normalize_messages(messages: Sequence[dict[str, Any]]) -> list[dict[str, Any
         if isinstance(provider_fields, dict) and provider_fields:
             entry["provider_specific_fields"] = provider_fields
 
+        if with_loss_mask:
+            entry["loss_mask"] = 1 if role == "assistant" else 0
+
         normalized.append(entry)
     return normalized
 
 
 def build_trajectories(messages: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Return the single model-facing trajectory segment."""
+    """Return the single model-facing trajectory segment (no compaction)."""
     return [{"type": TRAJECTORY, "messages": normalize_messages(messages)}]
+
+
+def normalize_export_trajectories(
+    entries: Sequence[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Normalize mini's alternating trajectory/compaction entries.
+
+    Each ``trajectory`` entry is one continuous model-view segment; compaction
+    entries keep their trigger metadata and carry normalized summarizer
+    request/response chat messages.
+    """
+    normalized: list[dict[str, Any]] = []
+    for entry in entries:
+        kind = entry.get("type")
+        if kind == TRAJECTORY:
+            normalized.append(
+                {
+                    "type": TRAJECTORY,
+                    "messages": normalize_messages(entry.get("messages") or []),
+                }
+            )
+        elif kind == COMPACTION:
+            response = entry.get("response")
+            normalized.append(
+                {
+                    **entry,
+                    "request": normalize_messages(entry.get("request") or [])
+                    if entry.get("request") is not None
+                    else None,
+                    "response": normalize_messages([response])[0]
+                    if isinstance(response, dict)
+                    else None,
+                }
+            )
+        else:
+            normalized.append(dict(entry))
+    return normalized
+
+
+def _is_exportable_message(message: dict[str, Any]) -> bool:
+    return (
+        message.get("role") in CHAT_ROLES
+        or message.get("type") == "function_call_output"
+    )
+
+
+def insert_condensation_markers(
+    messages: Sequence[dict[str, Any]],
+    normalized: list[dict[str, Any]],
+    trajectories: Sequence[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Insert OpenHands-style role="context" markers at compaction positions.
+
+    ``messages`` is the raw mini transcript; ``normalized`` its exported form.
+    ``summary_offset`` in a compaction result is the raw-message cutoff index, so
+    the marker is inserted after the forgotten messages and before the retained
+    tail, matching the OpenHands flat transcript annotation.
+    """
+    markers: list[tuple[int, dict[str, Any]]] = []
+    for entry in trajectories:
+        if entry.get("type") != COMPACTION:
+            continue
+        result = entry.get("result") or {}
+        offset = result.get("summary_offset")
+        if not isinstance(offset, int):
+            continue
+        position = sum(
+            1
+            for message in messages[: max(offset, 0)]
+            if _is_exportable_message(message)
+        )
+        markers.append(
+            (
+                position,
+                {
+                    "role": "context",
+                    "content": result.get("summary") or "",
+                    "kind": "Condensation",
+                    "id": result.get("id"),
+                    "timestamp": result.get("timestamp"),
+                    "source": result.get("source"),
+                    "summary_offset": offset,
+                    "forgotten_event_ids": result.get("forgotten_event_ids") or [],
+                    "llm_response_id": result.get("llm_response_id"),
+                },
+            )
+        )
+    for position, marker in sorted(markers, key=lambda item: item[0], reverse=True):
+        normalized.insert(min(position, len(normalized)), marker)
+    return normalized
+
+
+def build_export_messages(
+    messages: Sequence[dict[str, Any]],
+    trajectories: Sequence[dict[str, Any]] | None = None,
+    *,
+    with_loss_mask: bool = False,
+) -> list[dict[str, Any]]:
+    """Normalize the raw transcript and annotate condensation markers."""
+    normalized = normalize_messages(messages, with_loss_mask=with_loss_mask)
+    if trajectories:
+        normalized = insert_condensation_markers(messages, normalized, trajectories)
+    return normalized
 
 
 def build_history_dump(
@@ -110,6 +236,8 @@ def build_history_dump(
     messages: Sequence[dict[str, Any]],
     tools: Sequence[dict[str, Any]],
     git_patch: str,
+    model_view_messages: Sequence[dict[str, Any]] | None = None,
+    trajectories: Sequence[dict[str, Any]] | None = None,
     evaluation: Any = None,
     include_evaluation: bool = False,
     miniswe: dict[str, Any] | None = None,
@@ -123,7 +251,14 @@ def build_history_dump(
             key is written (with ``None`` for unavailable verdicts). When no judge
             is configured the key is omitted, matching the OpenHands runners.
     """
-    normalized = normalize_messages(messages)
+    normalized = (
+        build_export_messages(messages, trajectories, with_loss_mask=True)
+        if trajectories is not None
+        else normalize_messages(messages)
+    )
+    trajectory_messages = (
+        list(model_view_messages) if model_view_messages is not None else list(messages)
+    )
     dump: dict[str, Any] = {
         "instance_id": instance_id,
         "messages": normalized,
@@ -135,9 +270,12 @@ def build_history_dump(
     }
     if include_evaluation:
         dump["evaluation"] = evaluation
-    dump["trajectories"] = [
-        {"type": TRAJECTORY, "messages": normalize_messages(messages)}
-    ]
+    if trajectories is not None:
+        dump["trajectories"] = normalize_export_trajectories(trajectories)
+    else:
+        dump["trajectories"] = [
+            {"type": TRAJECTORY, "messages": normalize_messages(trajectory_messages)}
+        ]
     if miniswe is not None:
         dump["miniswe"] = dict(miniswe)
     return dump

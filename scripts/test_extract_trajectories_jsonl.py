@@ -151,3 +151,39 @@ def test_compaction_row_trains_only_the_summary_response():
         ("user", "request", 0),
         ("assistant", "the summary", 1),
     ]
+
+
+def test_missing_loss_mask_defaults_to_assistant_only():
+    system = _message("system", "sys")
+    user = _message("user", "task")
+    first = _message("assistant", "first")
+    repeated = _message("assistant", "repeated")
+    tool = _message("tool", "output", tool_call_id="call_1", name="bash")
+    after = _message("assistant", "after compaction")
+    history = _history(
+        [system, user, first, tool, repeated, after],
+        [
+            _trajectory_entry([system, user, first, tool, repeated]),
+            _compaction_entry([system, user, first], _summary()),
+            # Post-compaction replay: assistant messages already emitted above
+            # must stay context; only the newly generated turn trains.
+            _trajectory_entry([system, user, _summary(), repeated, after]),
+        ],
+    )
+
+    rows = _rows_by_index(history)
+    assert [mask for _, _, mask in _masks(rows[0])] == [0, 0, 1, 0, 1]
+    assert [mask for _, _, mask in _masks(rows[2])] == [0, 0, 0, 0, 1]
+
+
+def test_explicit_loss_mask_overrides_assistant_default():
+    system = _message("system", "sys")
+    assistant = _message("assistant", "answer", loss_mask=0)
+    history = _history(
+        [system, assistant],
+        [_trajectory_entry([system, assistant])],
+    )
+    assert _masks(extract.extract_trajectory_rows(history)[0]) == [
+        ("system", "sys", 0),
+        ("assistant", "answer", 0),
+    ]

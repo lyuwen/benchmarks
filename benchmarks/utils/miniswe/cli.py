@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import os
 from argparse import ArgumentParser, Namespace
-from typing import Literal
+from typing import Any, Literal
 
 
 MINISWE_SUPPORTED_CRITICS: tuple[str, ...] = ("pass", "empty_patch_critic")
@@ -43,6 +43,25 @@ def add_mini_common_args(parser: ArgumentParser) -> None:
         type=int,
         default=60,
         help="Per-command timeout in seconds (default: 60)",
+    )
+    parser.add_argument(
+        "--mini-condenser",
+        choices=["none", "replay"],
+        default="none",
+        help=(
+            "Request-view context condenser for mini rollouts: 'replay' "
+            "token-budgetedly summarizes an earlier span by replaying its real "
+            "messages (SDK/DSH replay condenser semantics); 'none' disables it."
+        ),
+    )
+    parser.add_argument(
+        "--mini-condenser-config",
+        type=parse_mini_condenser_config,
+        default=None,
+        help=(
+            "Inline JSON options for --mini-condenser replay, e.g. "
+            '\'{"threshold_ratio": 0.8, "retain_ratio": 0.16}\''
+        ),
     )
     parser.add_argument(
         "--mini-bash-env-file",
@@ -89,3 +108,16 @@ def mini_progress_path(mode: str, eval_output_dir: str, instance_id: str) -> str
 def mini_progress_console(mode: str) -> bool:
     """Whether progress lines are also mirrored to the real console."""
     return mode == "console"
+
+
+def parse_mini_condenser_config(value: str) -> dict[str, Any]:
+    """Parse the mini replay condenser config JSON into a dict."""
+    import json
+
+    try:
+        config = json.loads(value)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"invalid --mini-condenser-config JSON: {exc}") from exc
+    if not isinstance(config, dict):
+        raise ValueError("--mini-condenser-config must be a JSON object")
+    return config
