@@ -122,6 +122,30 @@ def get_instruction(
     return instruction
 
 
+def build_testbed_link_command(repo_path: str) -> str:
+    """Return a fault-tolerant command replacing ``/testbed`` with a symlink.
+
+    Image variants differ: some run as root without ``sudo`` installed, others
+    run as a non-root user with passwordless ``sudo``. Prefer the current
+    identity when it can write ``/``, fall back to non-interactive sudo, and
+    fail with a clear error instead of hanging on a password prompt or masking
+    a missing-command failure.
+    """
+    quoted_repo = shlex.quote(repo_path)
+    return f"""set -e
+if [ "$(id -u)" -eq 0 ] || [ -w / ]; then
+    rm -rf /testbed
+    ln -s {quoted_repo} /testbed
+elif command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+    sudo -n rm -rf /testbed
+    sudo -n ln -s {quoted_repo} /testbed
+else
+    echo "ERROR: cannot replace /testbed: need root, writable /, or passwordless sudo" >&2
+    exit 1
+fi
+test -d /testbed/"""
+
+
 class SWEBenchEvaluation(Evaluation):
     """
     Process-based SWE-bench evaluation implemented as a child of the
@@ -363,7 +387,7 @@ class SWEBenchEvaluation(Evaluation):
 
         logger.info("linking workspace to testbed: %s", repo_path)
         cp_testebed_repo = workspace.execute_command(
-            (f"sudo rm -rf /testbed ; sudo ln -s {repo_path} /testbed"),
+            build_testbed_link_command(repo_path),
             timeout=60,
         )
         assert cp_testebed_repo.exit_code == 0, (

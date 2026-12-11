@@ -2,7 +2,10 @@
 
 from typing import cast
 
-from benchmarks.swebench.run_infer import SWEBenchEvaluation
+from benchmarks.swebench.run_infer import (
+    SWEBenchEvaluation,
+    build_testbed_link_command,
+)
 from benchmarks.utils.models import EvalInstance
 from benchmarks.utils.tests.fakes import FakeWorkspace
 from openhands.sdk.workspace import RemoteWorkspace
@@ -27,9 +30,7 @@ def test_prepare_repo_copies_links_and_resets_testbed() -> None:
         commands[0]
         == "mkdir -p /workspace/django/ ; cp -r /testbed/. /workspace/django/"
     )
-    assert (
-        commands[1] == "sudo rm -rf /testbed ; sudo ln -s /workspace/django/ /testbed"
-    )
+    assert commands[1] == build_testbed_link_command("/workspace/django/")
     assert commands[2] == "cd /workspace/django/ ; git reset --hard"
 
 
@@ -55,3 +56,14 @@ def test_prepare_repo_resets_to_requested_baseline() -> None:
         "cd /workspace/scikit-learn/ ; git reset --hard "
         "a62775e99f2a5ea3d51db7160fad783f6cd8a4c5"
     )
+
+
+def test_testbed_link_command_is_root_and_sudo_tolerant() -> None:
+    command = build_testbed_link_command("/workspace/my repo/")
+    # Works as root without sudo, and falls back to non-interactive sudo only
+    # when the current identity cannot replace /testbed.
+    assert "id -u" in command
+    assert "command -v sudo" in command
+    assert "sudo -n rm -rf /testbed" in command
+    assert "ln -s '/workspace/my repo/' /testbed" in command
+    assert "test -d /testbed/" in command
