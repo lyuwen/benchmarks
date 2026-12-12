@@ -679,3 +679,113 @@ def test_network_policy_digest_changes_with_trial_manager_port() -> None:
     assert first["policy_digest"] != second["policy_digest"]
     assert first["rollout_manager"]["port"] == 43123
     assert second["infrastructure_endpoints"][0]["ports"] == [43124]
+
+
+def _write_history_row(path: Path, rows: list[dict]) -> None:
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+
+
+def _write_attempt_history(
+    output_dir: Path, instance_id: str, attempt: int, marker: str
+) -> None:
+    runner.write_json_atomic(
+        runner.history_file_path(str(output_dir), instance_id, attempt),
+        {"instance_id": instance_id, "marker": marker},
+    )
+
+
+def _canonical_marker(output_dir: Path, instance_id: str = "task") -> str:
+    canonical = history_io.read_json(
+        runner.canonical_history_path(str(output_dir), instance_id)
+    )
+    return str(canonical["marker"])
+
+
+def test_canonical_selection_prefers_success_over_older_error(
+    tmp_path: Path,
+) -> None:
+    output_dir = tmp_path / "out"
+    output_dir.mkdir()
+    output_path = output_dir / "output.jsonl"
+    _write_history_row(output_path, [{"instance_id": "task", "attempt": 2}])
+    _write_history_row(
+        output_dir / "output_errors.jsonl",
+        [{"instance_id": "task", "attempt": 1, "error": "earlier failure"}],
+    )
+    _write_attempt_history(output_dir, "task", 1, "attempt 1")
+    _write_attempt_history(output_dir, "task", 2, "attempt 2")
+
+    runner.publish_canonical_histories(str(output_dir), str(output_path))
+
+    assert _canonical_marker(output_dir) == "attempt 2"
+
+
+def test_canonical_selection_does_not_fall_back_when_winner_history_missing(
+    tmp_path: Path,
+) -> None:
+    output_dir = tmp_path / "out"
+    output_dir.mkdir()
+    output_path = output_dir / "output.jsonl"
+    _write_history_row(output_path, [{"instance_id": "task", "attempt": 2}])
+    _write_history_row(
+        output_dir / "output_errors.jsonl",
+        [{"instance_id": "task", "attempt": 1, "error": "earlier failure"}],
+    )
+    _write_attempt_history(output_dir, "task", 2, "attempt 2")
+
+    runner.publish_canonical_histories(str(output_dir), str(output_path))
+
+    # Attempt 1 has no saved history; the successful attempt 2 must be
+    # published rather than being replaced by the older error record.
+    assert _canonical_marker(output_dir) == "attempt 2"
+
+
+def test_canonical_selection_error_only_fallback_is_numeric_and_deterministic(
+    tmp_path: Path,
+) -> None:
+    output_dir = tmp_path / "out"
+    output_dir.mkdir()
+    output_path = output_dir / "output.jsonl"
+    output_path.write_text("", encoding="utf-8")
+    # Deliberately out of order, including a two-digit filename-sensitive case.
+    _write_history_row(
+        output_dir / "output_errors.jsonl",
+        [
+            {"instance_id": "task", "attempt": 10, "error": "late failure"},
+            {"instance_id": "task", "attempt": 2, "error": "early failure"},
+            {"instance_id": "task", "attempt": 9, "error": "middle failure"},
+        ],
+    )
+    _write_attempt_history(output_dir, "task", 2, "attempt 2")
+    _write_attempt_history(output_dir, "task", 9, "attempt 9")
+    _write_attempt_history(output_dir, "task", 10, "attempt 10")
+
+    runner.publish_canonical_histories(str(output_dir), str(output_path))
+
+    assert _canonical_marker(output_dir) == "attempt 10"
+
+
+def test_canonical_companions_share_selected_history(tmp_path: Path) -> None:
+    output_dir = tmp_path / "out"
+    output_dir.mkdir()
+    output_path = output_dir / "output.jsonl"
+    _write_history_row(output_path, [{"instance_id": "task", "attempt": 2}])
+    _write_history_row(
+        output_dir / "output_errors.jsonl",
+        [{"instance_id": "task", "attempt": 1, "error": "earlier failure"}],
+    )
+    _write_attempt_history(output_dir, "task", 1, "attempt 1")
+    _write_attempt_history(output_dir, "task", 2, "attempt 2")
+
+    runner.publish_canonical_histories(str(output_dir), str(output_path))
+
+    streamlined = history_io.read_json(
+        runner.canonical_streamlined_history_path(str(output_dir), "task")
+    )
+    lite = json.loads(
+        Path(
+            runner.canonical_streamlined_lite_history_path(str(output_dir), "task")
+        ).read_text()
+    )
+    assert streamlined["marker"] == "attempt 2"
+    assert lite["marker"] == "attempt 2"

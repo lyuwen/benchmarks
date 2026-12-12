@@ -1050,15 +1050,25 @@ def canonical_history_path(output_dir: str, instance_id: str) -> str:
 def publish_canonical_histories(output_dir: str, output_path: str) -> None:
     """Publish each instance's winning-attempt history under the canonical names.
 
+    Selection rule: the main output is authoritative. For each instance, the
+    successful record (no infrastructure ``error``) with the highest numeric
+    attempt wins. Error-only instances are a fallback, and use the highest
+    numeric error attempt. Error records never override a successful selection.
+    A selected successful attempt with no saved history is skipped; publication
+    never falls back to an older error attempt merely because its file exists.
+
     Writes gzipped ``<id>.history.json.gz`` and
     ``<id>.history.streamlined.json.gz`` plus the plain-text
     ``<id>.history.streamlined-lite.json`` companion.
     """
-    selected: dict[str, int] = {}
+    successful: dict[str, int] = {}
+    error_attempts: dict[str, int] = {}
+    main_output = os.path.normpath(output_path)
     candidates = [output_path, output_path.replace(".jsonl", "_errors.jsonl")]
     for path in candidates:
         if not os.path.isfile(path):
             continue
+        is_main = os.path.normpath(path) == main_output
         with open(path, encoding="utf-8") as handle:
             for line in handle:
                 line = line.strip()
@@ -1069,11 +1079,35 @@ def publish_canonical_histories(output_dir: str, output_path: str) -> None:
                 except json.JSONDecodeError:
                     continue
                 instance_id = row.get("instance_id")
-                if instance_id:
-                    selected[str(instance_id)] = int(row.get("attempt") or 1)
+                if not instance_id:
+                    continue
+                instance_id = str(instance_id)
+                try:
+                    attempt = int(row.get("attempt") or 1)
+                except (TypeError, ValueError):
+                    attempt = 1
+                if is_main and not row.get("error"):
+                    successful[instance_id] = max(
+                        attempt, successful.get(instance_id, 0)
+                    )
+                else:
+                    error_attempts[instance_id] = max(
+                        attempt, error_attempts.get(instance_id, 0)
+                    )
+
+    selected = dict(successful)
+    for instance_id, attempt in error_attempts.items():
+        selected.setdefault(instance_id, attempt)
+
     for instance_id, attempt in selected.items():
         source = history_file_path(output_dir, instance_id, attempt)
         if not os.path.isfile(source):
+            logger.warning(
+                "Selected attempt %d for %s has no saved history; skipping "
+                "canonical publication",
+                attempt,
+                instance_id,
+            )
             continue
         try:
             payload = read_json(source)

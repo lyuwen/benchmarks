@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -221,98 +223,166 @@ def test_cleanup_is_idempotent(monkeypatch: pytest.MonkeyPatch) -> None:
     assert removed == ["container123"]
 
 
-def test_run_streaming_flushes_each_line_for_live_tailing(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    log_path = tmp_path / "harness.jsonl"
-    observed: list[str] = []
+def _streaming_workspace(script: Path) -> DockerContainerWorkspace:
+    return make_workspace(docker_bin=str(script))
 
-    class FakePopen:
-        def __init__(self, argv, **kwargs):
-            self.stdout = self._lines()
-            self.returncode = 0
 
-        def _lines(self):
-            yield "first event\n"
-            # Runs after run_streaming wrote the first line but before the
-            # process exits: the file must already contain it.
-            observed.append(log_path.read_text())
-            yield "second event\n"
-
-        def wait(self, timeout=None):
-            return self.returncode
-
-        def kill(self) -> None:
-            pass
-
-        def poll(self):
-            return self.returncode
-
-    monkeypatch.setattr(
-        workspace_module.subprocess,
-        "Popen",
-        lambda argv, **kwargs: FakePopen(argv, **kwargs),
-    )
-    ws = make_workspace()
-    ws.run_streaming(
-        ["/opt/harness/claude", "-p", "hi"],
-        cwd="/testbed",
-        log_path=log_path,
-        timeout_sec=30,
-    )
-    assert observed == ["first event\n"]
-    assert log_path.read_text() == "first event\nsecond event\n"
+def _streaming_script(tmp_path: Path, name: str, body: str) -> Path:
+    script = tmp_path / name
+    script.write_text("#!/bin/sh\n" + body + "\n", encoding="utf-8")
+    script.chmod(0o755)
+    return script
 
 
 def test_run_streaming_streams_to_log_and_wraps_timeout(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    captured: dict[str, object] = {}
-
-    class FakePopen:
-        def __init__(self, argv, **kwargs):
-            captured["argv"] = argv
-            captured["popen"] = True
-            self.stdout = iter(["line one\n", "line two\n"])
-            self.returncode = 0
-
-        def wait(self, timeout=None):
-            captured["wait_timeout"] = timeout
-            return self.returncode
-
-        def kill(self) -> None:
-            captured["killed"] = True
-
-        def poll(self):
-            return self.returncode
-
-    monkeypatch.setattr(
-        workspace_module.subprocess,
-        "Popen",
-        lambda argv, **kwargs: FakePopen(argv, **kwargs),
+    args_file = tmp_path / "args.txt"
+    script = _streaming_script(
+        tmp_path,
+        "fake-docker",
+        'printf "%s\\n" "$@" > "$ARGS_FILE"\nprintf "line one\\n"\nprintf "line two\\n"',
     )
-    ws = make_workspace()
+    monkeypatch.setenv("ARGS_FILE", str(args_file))
+    ws = _streaming_workspace(script)
     log_path = tmp_path / "harness.jsonl"
     outcome = ws.run_streaming(
         ["/opt/harness/claude", "-p", "hi"],
         cwd="/testbed",
-        env={"A": "b"},
         log_path=log_path,
         timeout_sec=30,
     )
-    argv = captured["argv"]
-    assert isinstance(argv, list)
-    assert argv[argv.index("container123") + 1 :][:4] == [
-        "timeout",
-        "-k",
-        "10",
-        "30",
-    ]
-    assert captured["wait_timeout"] == 150
     assert log_path.read_text() == "line one\nline two\n"
     assert outcome.exit_code == 0
     assert outcome.timed_out is False
     assert "line one" in outcome.tail
+    args = args_file.read_text().splitlines()
+    assert "timeout" in args
+    wrapper = args[args.index("timeout") :]
+    assert wrapper[:4] == ["timeout", "-k", "10", "30"]
+
+
+def test_run_streaming_preserves_fractional_container_timeout(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    args_file = tmp_path / "args.txt"
+    script = _streaming_script(
+        tmp_path, "fake-docker", 'printf "%s\\n" "$@" > "$ARGS_FILE"'
+    )
+    monkeypatch.setenv("ARGS_FILE", str(args_file))
+    ws = _streaming_workspace(script)
+    ws.run_streaming(
+        ["/opt/harness/claude"],
+        log_path=tmp_path / "harness.jsonl",
+        timeout_sec=0.5,
+    )
+    args = args_file.read_text().splitlines()
+    assert args[args.index("timeout") + 3] == "0.5"
+
+
+def test_run_streaming_flushes_each_line_for_live_tailing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    marker = tmp_path / "continue"
+    script = _streaming_script(
+        tmp_path,
+        "fake-docker",
+        f'printf "first event\\n"\n'
+        f"while [ ! -f {marker} ]; do sleep 0.02; done\n"
+        'printf "second event\\n"',
+    )
+    ws = _streaming_workspace(script)
+    log_path = tmp_path / "harness.jsonl"
+    observed: list[str] = []
+
+    def release_when_visible() -> None:
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            if log_path.exists() and "first event" in log_path.read_text():
+                observed.append(log_path.read_text())
+                marker.touch()
+                return
+            time.sleep(0.01)
+        marker.touch()
+
+    thread = threading.Thread(target=release_when_visible)
+    thread.start()
+    try:
+        ws.run_streaming(
+            ["/opt/harness/claude", "-p", "hi"],
+            log_path=log_path,
+            timeout_sec=30,
+            container_timeout=False,
+        )
+    finally:
+        thread.join(timeout=5)
+    assert observed == ["first event\n"]
+    assert log_path.read_text() == "first event\nsecond event\n"
+
+
+def test_run_streaming_host_deadline_bounds_silent_process(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    script = _streaming_script(tmp_path, "fake-docker", "exec sleep 30")
+    monkeypatch.setattr(
+        DockerContainerWorkspace, "_kill_container_process", lambda self, program: None
+    )
+    ws = _streaming_workspace(script)
+    started = time.monotonic()
+    outcome = ws.run_streaming(
+        ["/opt/harness/claude", "-p", "hi"],
+        log_path=tmp_path / "harness.jsonl",
+        timeout_sec=1,
+        container_timeout=False,
+        deadline_grace_sec=0.1,
+    )
+    elapsed = time.monotonic() - started
+    assert outcome.timed_out is True
+    assert outcome.exit_code == 124
+    assert elapsed < 2.0
+
+
+def test_run_streaming_deadline_keeps_partial_output(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    script = _streaming_script(
+        tmp_path, "fake-docker", "printf 'partial-only'\nexec sleep 30"
+    )
+    monkeypatch.setattr(
+        DockerContainerWorkspace, "_kill_container_process", lambda self, program: None
+    )
+    ws = _streaming_workspace(script)
+    log_path = tmp_path / "harness.jsonl"
+    outcome = ws.run_streaming(
+        ["/opt/harness/claude"],
+        log_path=log_path,
+        timeout_sec=0.5,
+        container_timeout=False,
+        deadline_grace_sec=0.1,
+    )
+    assert outcome.timed_out is True
+    assert log_path.read_text() == "partial-only"
+    assert outcome.tail == "partial-only"
+
+
+def test_run_streaming_timeout_zero_disables_host_deadline(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    script = _streaming_script(
+        tmp_path, "fake-docker", "sleep 0.2\nprintf 'finished\\n'"
+    )
+    monkeypatch.setattr(
+        DockerContainerWorkspace, "_kill_container_process", lambda self, program: None
+    )
+    ws = _streaming_workspace(script)
+    outcome = ws.run_streaming(
+        ["/opt/harness/claude"],
+        log_path=tmp_path / "harness.jsonl",
+        timeout_sec=0,
+    )
+    assert outcome.timed_out is False
+    assert outcome.exit_code == 0
+    assert outcome.tail == "finished\n"
 
 
 class _FakeEgress:

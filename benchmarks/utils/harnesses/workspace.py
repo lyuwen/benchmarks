@@ -14,7 +14,10 @@ the evaluation orchestrator touches (``execute_command``, ``file_download``,
 
 from __future__ import annotations
 
+import codecs
 import logging
+import os
+import selectors
 import shlex
 import subprocess
 import tempfile
@@ -445,9 +448,8 @@ class DockerContainerWorkspace:
         """Run a long-lived process, streaming its output to a host file.
 
         The process is wrapped in the container's ``timeout`` when a wall-clock
-        budget is configured, so it cannot outlive the benchmark's conversation
-        timeout. A host-side backstop kills the exec client if Docker itself
-        hangs.
+        budget is configured. A host-side monotonic deadline independently bounds
+        the Docker client, including a client whose stdout pipe never closes.
         """
         path = Path(log_path)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -456,54 +458,125 @@ class DockerContainerWorkspace:
         if timeout_sec is not None and timeout_sec > 0:
             host_timeout = timeout_sec + deadline_grace_sec
             if container_timeout:
+                # Do not truncate positive fractional values into 0, which
+                # would disable the in-container timeout command entirely.
+                container_seconds = f"{max(timeout_sec, 0.001):g}"
                 exec_argv = [
                     "timeout",
                     "-k",
                     "10",
-                    str(int(timeout_sec)),
+                    container_seconds,
                     *exec_argv,
                 ]
         docker_argv = self._exec_argv(exec_argv, cwd=cwd, env=env)
 
         started = time.monotonic()
+        host_deadline = started + host_timeout if host_timeout is not None else None
         timed_out = False
+        exit_code: int | None = None
         tail: list[str] = []
-        process: subprocess.Popen[str] | None = None
-        # Line-buffered so the file can be tailed live while the harness runs;
-        # otherwise Python's block buffering would delay events until the buffer
-        # fills or the process exits.
+        process: subprocess.Popen[bytes] | None = None
+        selector: selectors.BaseSelector | None = None
+        decoder = codecs.getincrementaldecoder("utf-8")("replace")
+
+        def append_output(data: bytes, *, final: bool = False) -> None:
+            text = decoder.decode(data, final=final)
+            if not text:
+                return
+            log.write(text)
+            log.flush()
+            if tail and not tail[-1].endswith(("\n", "\r")):
+                tail[-1:] = (tail[-1] + text).splitlines(keepends=True)
+            else:
+                tail.extend(text.splitlines(keepends=True))
+            if len(tail) > STREAM_TAIL_LINES:
+                del tail[: len(tail) - STREAM_TAIL_LINES]
+
+        # Line-buffered log; append_output flushes explicitly so a reader can
+        # tail partial lines while the harness is still running.
         with open(path, "w", encoding="utf-8", buffering=1) as log:
             try:
                 process = subprocess.Popen(  # noqa: S603 - argv list, no shell
                     docker_argv,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
-                    text=True,
-                    bufsize=1,
+                    bufsize=0,
                 )
                 assert process.stdout is not None
-                for line in process.stdout:
-                    log.write(line)
-                    tail.append(line)
-                    if len(tail) > STREAM_TAIL_LINES:
-                        tail.pop(0)
-                exit_code = process.wait(timeout=host_timeout)
-            except subprocess.TimeoutExpired:
-                timed_out = True
-                if process is not None:
-                    process.kill()
-                    process.wait()
-                exit_code = 124
-                self._kill_container_process(argv[0])
+                fd = process.stdout.fileno()
+                os.set_blocking(fd, False)
+                selector = selectors.DefaultSelector()
+                selector.register(process.stdout, selectors.EVENT_READ)
+
+                while True:
+                    remaining: float | None = None
+                    if host_deadline is not None:
+                        remaining = host_deadline - time.monotonic()
+                        if remaining <= 0:
+                            timed_out = True
+                            append_output(b"", final=True)
+                            break
+                    events = selector.select(
+                        timeout=min(remaining, 0.2) if remaining is not None else 0.2
+                    )
+                    if not events:
+                        continue
+                    try:
+                        chunk = os.read(fd, 65536)
+                    except BlockingIOError:
+                        continue
+                    if chunk:
+                        append_output(chunk)
+                    else:
+                        append_output(b"", final=True)
+                        break
+
+                if not timed_out and process is not None:
+                    wait_timeout: float | None = None
+                    if host_deadline is not None:
+                        wait_timeout = max(host_deadline - time.monotonic(), 0.0)
+                    try:
+                        exit_code = process.wait(timeout=wait_timeout)
+                    except subprocess.TimeoutExpired:
+                        timed_out = True
             except FileNotFoundError as exc:
                 raise WorkspaceError(
                     f"Docker CLI {docker_argv[0]!r} is not available"
                 ) from exc
+            except BaseException:
+                # Interrupt/exceptional exit: never leave the host child running.
+                if process is not None and process.poll() is None:
+                    process.kill()
+                    try:
+                        process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:  # pragma: no cover
+                        pass
+                raise
+            finally:
+                if selector is not None:
+                    selector.close()
+                if process is not None and process.stdout is not None:
+                    try:
+                        process.stdout.close()
+                    except OSError:  # pragma: no cover - best effort
+                        pass
+
+        if timed_out:
+            if process is not None:
+                if process.poll() is None:
+                    process.kill()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:  # pragma: no cover
+                    pass
+            self._kill_container_process(argv[0])
+            exit_code = 124
+
         duration = time.monotonic() - started
         if exit_code == 124 and timeout_sec is not None:
             timed_out = True
         outcome = ProcessOutcome(
-            exit_code=exit_code,
+            exit_code=int(exit_code if exit_code is not None else 124),
             duration_seconds=duration,
             timed_out=timed_out,
             log_path=str(path),
