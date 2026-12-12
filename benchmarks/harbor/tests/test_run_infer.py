@@ -791,3 +791,40 @@ def test_external_provider_keeps_no_network_mode_with_infrastructure_exception(
     assert mode == "no-network"
     assert effective_mode == "no-network"
     assert [endpoint.ports for endpoint in policy.infrastructure_endpoints] == [(8443,)]
+
+
+def test_no_network_policy_can_skip_provider_endpoint_for_harness(
+    tmp_path: Path,
+) -> None:
+    from ipaddress import ip_network
+
+    from benchmarks.harbor.run_infer import resolve_task_network_policy
+    from openhands.workspace.docker.network_policy import AllowedEndpoint
+
+    root = tmp_path / "offline"
+    write_task(
+        root,
+        "offline",
+        task_toml=(
+            'schema_version = "1.3"\n\n'
+            '[agent]\nnetwork_mode = "no-network"\n\n'
+            '[environment]\ndocker_image = "img"\n'
+        ),
+    )
+    task = load_tasks(root).tasks[0]
+    manager_endpoint = AllowedEndpoint(
+        destination=ip_network("172.17.0.1/32"),
+        protocol="tcp",
+        ports=(43123,),
+        description="harness-rollout-manager",
+    )
+    policy, mode, _digest, extra_hosts, effective_mode = resolve_task_network_policy(
+        task,
+        "https://203.0.113.10:8443/v1",
+        (manager_endpoint,),
+        include_provider_egress=False,
+    )
+    assert mode == "no-network"
+    assert effective_mode == "no-network"
+    assert policy.infrastructure_endpoints == (manager_endpoint,)
+    assert extra_hosts == {}

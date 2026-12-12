@@ -16,7 +16,7 @@ import os
 from pathlib import Path
 from typing import List, cast
 
-from pydantic import Field
+from pydantic import Field, PrivateAttr
 
 from benchmarks.swerebenchv2.build_images import get_official_docker_image
 
@@ -46,10 +46,16 @@ from benchmarks.utils.harnesses import (
 )
 from benchmarks.utils.harnesses.distribution import build_distribution_bind_volumes
 from benchmarks.utils.harnesses.llm_config import build_harness_config
-from benchmarks.utils.harnesses.runner import env_from_setup_commands
+from benchmarks.utils.harnesses.runner import (
+    RolloutManager,
+    env_from_setup_commands,
+    policy_with_rollout_manager_endpoint,
+    prepare_rollout_manager,
+)
 from benchmarks.utils.harnesses.workspace import DockerContainerWorkspace
 from benchmarks.utils.mirror_config import get_mirror_env_commands
 from benchmarks.utils.models import EvalInstance, EvalMetadata, EvalOutput
+from benchmarks.utils.workspace_network import resolve_network_policy
 from openhands.sdk import get_logger
 from openhands.sdk.workspace import RemoteWorkspace
 
@@ -61,6 +67,10 @@ class SWERebenchV2HarnessEvaluation(SWERebenchV2Evaluation):
     """SWE-rebench-V2 evaluator whose per-instance loop is a blackbox harness."""
 
     harness_config: HarnessConfig = Field(default_factory=HarnessConfig)
+
+    _prepared_managers: dict[str, tuple[RolloutManager, str]] = PrivateAttr(
+        default_factory=dict
+    )
 
     def _capture_conversation_archive(
         self, workspace: RemoteWorkspace, instance: EvalInstance
@@ -91,20 +101,44 @@ class SWERebenchV2HarnessEvaluation(SWERebenchV2Evaluation):
         bind_volumes = build_distribution_bind_volumes(
             self.harness_config, distribution
         )
-        workspace = DockerContainerWorkspace.start(
-            image=image,
-            working_dir="/",
-            pull_missing=not self.harness_config.skip_image_pull,
-            bind_volumes=bind_volumes,
+        manager, manager_host = prepare_rollout_manager(
+            instance_id=instance.id,
+            attempt=self.current_attempt,
+            output_dir=self.metadata.eval_output_dir,
+            config=self.harness_config,
+            llm=self.metadata.llm,
         )
-        for cmd in self.metadata.env_setup_commands or []:
-            result = workspace.execute_command(cmd)
-            if result.exit_code != 0:
-                logger.warning(
-                    "Harness env setup command failed (continuing): %r: %s",
-                    cmd,
-                    result.stderr,
-                )
+        try:
+            policy = resolve_network_policy("docker")
+            policy = policy_with_rollout_manager_endpoint(
+                policy, manager_host, manager.port
+            )
+            workspace = DockerContainerWorkspace.start(
+                image=image,
+                working_dir="/",
+                pull_missing=not self.harness_config.skip_image_pull,
+                bind_volumes=bind_volumes,
+                network_policy=policy,
+                host_alias=manager_host,
+            )
+        except BaseException:
+            manager.stop()
+            raise
+        self._prepared_managers[instance.id] = (manager, manager_host)
+        try:
+            for cmd in self.metadata.env_setup_commands or []:
+                result = workspace.execute_command(cmd)
+                if result.exit_code != 0:
+                    logger.warning(
+                        "Harness env setup command failed (continuing): %r: %s",
+                        cmd,
+                        result.stderr,
+                    )
+        except BaseException:
+            workspace.cleanup()
+            manager.stop()
+            self._prepared_managers.pop(instance.id, None)
+            raise
         return cast(RemoteWorkspace, workspace)
 
     # ---- Hook: evaluate one instance ---------------------------------------------
@@ -122,27 +156,35 @@ class SWERebenchV2HarnessEvaluation(SWERebenchV2Evaluation):
             metadata=self.metadata,
             workspace_path=workspace.working_dir,
         )
-        result = run_harness_instance(
-            HarnessRunRequest(
-                instance=instance,
-                attempt=self.current_attempt,
-                repo_path=repo_path,
-                base_commit=base_commit,
-                instruction=instruction,
-                output_dir=self.metadata.eval_output_dir,
-                max_iterations=self.metadata.max_iterations,
-                conversation_timeout=(
-                    float(self.metadata.conversation_timeout)
-                    if self.metadata.conversation_timeout
-                    else None
+        prepared = self._prepared_managers.pop(instance.id, None)
+        manager, manager_host = prepared if prepared is not None else (None, None)
+        try:
+            result = run_harness_instance(
+                HarnessRunRequest(
+                    instance=instance,
+                    attempt=self.current_attempt,
+                    repo_path=repo_path,
+                    base_commit=base_commit,
+                    instruction=instruction,
+                    output_dir=self.metadata.eval_output_dir,
+                    max_iterations=self.metadata.max_iterations,
+                    conversation_timeout=(
+                        float(self.metadata.conversation_timeout)
+                        if self.metadata.conversation_timeout
+                        else None
+                    ),
+                    extra_env=env_from_setup_commands(self.metadata.env_setup_commands),
                 ),
-                extra_env=env_from_setup_commands(self.metadata.env_setup_commands),
-            ),
-            workspace=workspace,
-            config=self.harness_config,
-            llm=self.metadata.llm,
-            judge=self.judge,
-        )
+                workspace=workspace,
+                config=self.harness_config,
+                llm=self.metadata.llm,
+                judge=self.judge,
+                manager=manager,
+                proxy_host=manager_host,
+            )
+        finally:
+            if manager is not None:
+                manager.stop()
         return EvalOutput(
             instance_id=instance.id,
             attempt=self.current_attempt,

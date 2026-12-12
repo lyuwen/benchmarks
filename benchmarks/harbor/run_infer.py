@@ -574,6 +574,9 @@ def _llm_egress_config(
 def resolve_task_network_policy(
     task: HarborTask,
     llm_base_url: str | None = None,
+    infrastructure_endpoints: tuple[AllowedEndpoint, ...] = (),
+    *,
+    include_provider_egress: bool = True,
 ) -> tuple[WorkspaceNetworkPolicy, str, str | None, dict[str, str], str]:
     """Resolve a task's agent-phase egress policy for the Docker backend.
 
@@ -593,13 +596,19 @@ def resolve_task_network_policy(
     extra_hosts: dict[str, str] = {}
     effective_mode: str = str(mode)
     if mode == "no-network":
-        endpoints, extra_hosts = _llm_egress_config(llm_base_url)
+        if include_provider_egress:
+            endpoints, extra_hosts = _llm_egress_config(llm_base_url)
+        else:
+            endpoints, extra_hosts = (), {}
         policy = WorkspaceNetworkPolicy(
             mode="no-network",
-            infrastructure_endpoints=endpoints,
+            infrastructure_endpoints=(*endpoints, *infrastructure_endpoints),
         )
     else:
-        policy = WorkspaceNetworkPolicy(mode=mode)
+        policy = WorkspaceNetworkPolicy(
+            mode=mode,
+            infrastructure_endpoints=infrastructure_endpoints,
+        )
     policy = resolve_network_policy("docker", explicit=policy)
     digest = policy_digest(render_rules(policy)) if policy.requires_sidecar else None
     return policy, str(mode), digest, extra_hosts, effective_mode
@@ -920,6 +929,25 @@ class HarborEvaluation(Evaluation):
 
     # -- hooks -------------------------------------------------------------
 
+    def _include_provider_egress(self) -> bool:
+        """Whether the in-container agent needs the provider endpoint.
+
+        OpenHands calls the provider from inside the task container; blackbox
+        harnesses route model traffic through the host rollout manager instead.
+        """
+        return True
+
+    def _prepare_network_infrastructure(
+        self, task: HarborTask, instance: EvalInstance
+    ) -> tuple[tuple[AllowedEndpoint, ...], dict[str, str]]:
+        """Hook for runtime infrastructure exceptions needed before launch."""
+        del task, instance
+        return (), {}
+
+    def _cleanup_network_infrastructure(self, instance: EvalInstance) -> None:
+        """Hook to release infrastructure started by the prepare hook."""
+        del instance
+
     def prepare_workspace(
         self,
         instance: EvalInstance,
@@ -939,13 +967,26 @@ class HarborEvaluation(Evaluation):
         verifier_effective_mode = (
             agent_phase_mode if shared_verifier else verifier_phase_mode
         )
-        (
-            network_policy,
-            agent_network_mode,
-            network_policy_digest,
-            network_extra_hosts,
-            effective_policy_mode,
-        ) = resolve_task_network_policy(task, self.metadata.llm.base_url)
+        infrastructure_endpoints, infrastructure_hosts = (
+            self._prepare_network_infrastructure(task, instance)
+        )
+        try:
+            (
+                network_policy,
+                agent_network_mode,
+                network_policy_digest,
+                network_extra_hosts,
+                effective_policy_mode,
+            ) = resolve_task_network_policy(
+                task,
+                self.metadata.llm.base_url,
+                infrastructure_endpoints,
+                include_provider_egress=self._include_provider_egress(),
+            )
+        except BaseException:
+            self._cleanup_network_infrastructure(instance)
+            raise
+        network_extra_hosts.update(infrastructure_hosts)
         settings = {
             "image": image.reference,
             "image_digest": image.digest,
@@ -982,23 +1023,27 @@ class HarborEvaluation(Evaluation):
         ):
             environment_upload = str(task.environment_dir)
             settings["environment_dir_uploaded_to"] = workdir
-        workspace = HarborDockerWorkspace(
-            base_image=image.reference,
-            working_dir=workdir,
-            agent_plugin_image=self.agent_plugin_image,
-            agent_plugin_image_musl=self.agent_plugin_image_musl,
-            task_env=task_env,
-            cpus=task.config.environment.cpus,
-            memory_mb=task.config.environment.memory_mb,
-            memory_limit=self.workspace_memory_limit or "14g",
-            healthcheck=task.config.environment.healthcheck,
-            upload_environment_dir=environment_upload,
-            network_policy=network_policy,
-            extra_hosts=network_extra_hosts,
-            bind_volumes=bind_volumes,
-            forward_env=list(forward_env or []),
-            detach_logs=self.detach_docker_logs,
-        )
+        try:
+            workspace = HarborDockerWorkspace(
+                base_image=image.reference,
+                working_dir=workdir,
+                agent_plugin_image=self.agent_plugin_image,
+                agent_plugin_image_musl=self.agent_plugin_image_musl,
+                task_env=task_env,
+                cpus=task.config.environment.cpus,
+                memory_mb=task.config.environment.memory_mb,
+                memory_limit=self.workspace_memory_limit or "14g",
+                healthcheck=task.config.environment.healthcheck,
+                upload_environment_dir=environment_upload,
+                network_policy=network_policy,
+                extra_hosts=network_extra_hosts,
+                bind_volumes=bind_volumes,
+                forward_env=list(forward_env or []),
+                detach_logs=self.detach_docker_logs,
+            )
+        except BaseException:
+            self._cleanup_network_infrastructure(instance)
+            raise
         settings["image_digest"] = workspace.image_digest or image.digest
         try:
             for command in self.metadata.env_setup_commands or []:
@@ -1010,6 +1055,7 @@ class HarborEvaluation(Evaluation):
                     )
         except Exception:
             workspace.cleanup()
+            self._cleanup_network_infrastructure(instance)
             raise
         logger.info(
             "Workspace ready for %s (image=%s workdir=%s)",

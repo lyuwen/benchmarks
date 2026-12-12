@@ -596,3 +596,103 @@ def test_no_managed_docker_residue_remains() -> None:
         f"leaked managed containers: {containers.stdout}"
     )
     assert networks.stdout.strip() == "", f"leaked managed networks: {networks.stdout}"
+
+
+def test_plain_harness_container_gets_only_exact_infrastructure_port(
+    sidecar_image: str,
+    state_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A blackbox task container must honor OH_NETWORK_MODE exceptions.
+
+    The rollout-manager endpoint is allowed exactly (host IP + TCP port); a
+    second listening host port must remain unreachable. This exercises the
+    plain-container sidecar path used by the standalone harness entries.
+    """
+    from ipaddress import ip_network
+
+    from benchmarks.utils.harnesses.workspace import DockerContainerWorkspace
+    from openhands.workspace.docker.network_policy import (
+        AllowedEndpoint,
+        WorkspaceNetworkPolicy,
+    )
+
+    monkeypatch.setenv("OH_EGRESS_IMAGE", sidecar_image)
+
+    gateway_proc = _docker(
+        "network", "inspect", "bridge", "--format", "{{(index .IPAM.Config 0).Gateway}}"
+    )
+    if gateway_proc.returncode != 0:
+        pytest.skip(f"cannot inspect docker bridge gateway: {gateway_proc.stderr}")
+    gateway = gateway_proc.stdout.strip()
+    if not gateway:
+        pytest.skip("docker bridge has no gateway")
+
+    def listener() -> tuple[socket.socket, int, list[socket.socket]]:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind(("0.0.0.0", 0))
+        sock.listen(1)
+        accepted: list[socket.socket] = []
+        port = int(sock.getsockname()[1])
+        return sock, port, accepted
+
+    allowed_sock, allowed_port, allowed_conns = listener()
+    blocked_sock, blocked_port, blocked_conns = listener()
+    import threading
+
+    def accept_forever(sock: socket.socket, accepted: list[socket.socket]) -> None:
+        try:
+            while True:
+                conn, _ = sock.accept()
+                accepted.append(conn)
+        except OSError:
+            return
+
+    threads = [
+        threading.Thread(
+            target=accept_forever, args=(allowed_sock, allowed_conns), daemon=True
+        ),
+        threading.Thread(
+            target=accept_forever, args=(blocked_sock, blocked_conns), daemon=True
+        ),
+    ]
+    for thread in threads:
+        thread.start()
+
+    endpoint = AllowedEndpoint(
+        destination=ip_network(f"{gateway}/32"),
+        protocol="tcp",
+        ports=(allowed_port,),
+        description="harness-rollout-manager",
+    )
+    workspace = None
+    try:
+        workspace = DockerContainerWorkspace.start(
+            image=PROBE_IMAGE,
+            network_policy=WorkspaceNetworkPolicy(
+                mode="no-network", infrastructure_endpoints=(endpoint,)
+            ),
+            host_alias=gateway,
+            start_timeout=120,
+        )
+        allowed = workspace.execute_command(
+            f"bash -lc 'timeout 5 bash -c \"exec 3<>/dev/tcp/{gateway}/{allowed_port}\" && echo ALLOWED'",
+            timeout=30,
+        )
+        blocked = workspace.execute_command(
+            f"bash -lc 'timeout 5 bash -c \"exec 3<>/dev/tcp/{gateway}/{blocked_port}\" && echo BLOCKED'",
+            timeout=30,
+        )
+        assert "ALLOWED" in allowed.stdout
+        assert "BLOCKED" not in blocked.stdout
+    finally:
+        if workspace is not None:
+            workspace.cleanup()
+        for sock, conns in (
+            (allowed_sock, allowed_conns),
+            (blocked_sock, blocked_conns),
+        ):
+            for conn in conns:
+                conn.close()
+            sock.close()

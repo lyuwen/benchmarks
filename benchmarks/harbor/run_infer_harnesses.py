@@ -21,7 +21,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-from pydantic import Field
+from pydantic import Field, PrivateAttr
 
 from benchmarks.harbor.judge import STATUS_SCORED  # noqa: F401 - re-exported
 from benchmarks.harbor.run_infer import (
@@ -34,7 +34,7 @@ from benchmarks.harbor.run_infer import (
     build_parser,
     task_base_commit,
 )
-from benchmarks.harbor.task import HarborTaskError, resolve_phase_network_modes
+from benchmarks.harbor.task import HarborTaskError
 from benchmarks.utils.args_parser import get_parser  # noqa: F401 - typing helper
 from benchmarks.utils.critics import create_critic
 from benchmarks.utils.evaluation_utils import (
@@ -48,9 +48,12 @@ from benchmarks.utils.harnesses import (
     validate_harness_args,
 )
 from benchmarks.utils.harnesses.llm_config import build_harness_config
+from benchmarks.utils.harnesses.rollout import RolloutManager
 from benchmarks.utils.harnesses.runner import (
     HarnessRunRequest,
     env_from_setup_commands,
+    prepare_rollout_manager,
+    rollout_manager_endpoint,
     run_harness_instance,
 )
 from benchmarks.utils.harnesses.workspace import DockerContainerWorkspace
@@ -58,20 +61,19 @@ from benchmarks.utils.mirror_config import get_mirror_env_commands
 from benchmarks.utils.models import EvalInstance, EvalMetadata
 from openhands.sdk import get_logger
 from openhands.sdk.workspace import RemoteWorkspace
+from openhands.workspace.docker.network_policy import AllowedEndpoint
 
 
 logger = get_logger(__name__)
 
 
 def _harness_unsupported(task: HarborTask) -> str | None:
-    """Return why this task cannot run a blackbox harness, or None."""
-    agent_mode, _verifier_mode = resolve_phase_network_modes(task.config)
-    if agent_mode != "public":
-        return (
-            f"agent network_mode={agent_mode!r}; harness runs need the task "
-            "container to reach the host-side rollout-manager proxy, so they "
-            "currently require public agent networking"
-        )
+    """Return why this task cannot run a blackbox harness, or None.
+
+    Non-public agent networking is supported: the rollout-manager endpoint is
+    added to the task's policy as an exact infrastructure exception. Verifier
+    phase/network validation still happens in HarborEvaluation.
+    """
     if task_base_commit(task) is None:
         return (
             "no [metadata].base_commit_hash; harness rollouts need a git "
@@ -102,6 +104,32 @@ class HarborHarnessEvaluation(HarborEvaluation):
         return {"status": "skipped", "reason": "harness runner owns finalization"}
 
     harness_config: HarnessConfig = Field(default_factory=HarnessConfig)
+
+    _prepared_managers: dict[str, tuple[RolloutManager, str]] = PrivateAttr(
+        default_factory=dict
+    )
+
+    def _include_provider_egress(self) -> bool:
+        return False
+
+    def _prepare_network_infrastructure(
+        self, task: HarborTask, instance: EvalInstance
+    ) -> tuple[tuple[AllowedEndpoint, ...], dict[str, str]]:
+        del task
+        manager, host = prepare_rollout_manager(
+            instance_id=instance.id,
+            attempt=self.current_attempt,
+            output_dir=self.metadata.eval_output_dir,
+            config=self.harness_config,
+            llm=self.metadata.llm,
+        )
+        self._prepared_managers[instance.id] = (manager, host)
+        return (rollout_manager_endpoint(host, manager.port),), {}
+
+    def _cleanup_network_infrastructure(self, instance: EvalInstance) -> None:
+        prepared = self._prepared_managers.pop(instance.id, None)
+        if prepared is not None:
+            prepared[0].stop()
 
     def _capture_conversation_archive(
         self, workspace: RemoteWorkspace, instance: EvalInstance
@@ -166,12 +194,20 @@ class HarborHarnessEvaluation(HarborEvaluation):
             conversation_timeout=timeout,
             extra_env=env_from_setup_commands(self.metadata.env_setup_commands),
         )
-        result = run_harness_instance(
-            request,
-            workspace=adapter,
-            config=self.harness_config,
-            llm=self.metadata.llm,
-        )
+        prepared = self._prepared_managers.pop(instance.id, None)
+        manager, manager_host = prepared if prepared is not None else (None, None)
+        try:
+            result = run_harness_instance(
+                request,
+                workspace=adapter,
+                config=self.harness_config,
+                llm=self.metadata.llm,
+                manager=manager,
+                proxy_host=manager_host,
+            )
+        finally:
+            if manager is not None:
+                manager.stop()
 
         history: dict[str, Any] = (
             result.history if isinstance(result.history, dict) else {}

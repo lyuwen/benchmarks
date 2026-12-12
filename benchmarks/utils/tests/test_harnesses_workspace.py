@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -26,7 +27,7 @@ class RecordedRun:
 
 
 def make_workspace(**overrides) -> DockerContainerWorkspace:
-    defaults = dict(
+    defaults: dict[str, Any] = dict(
         image="example/image:tag",
         container_name="harness-abc",
         container_id="container123",
@@ -312,3 +313,95 @@ def test_run_streaming_streams_to_log_and_wraps_timeout(
     assert outcome.exit_code == 0
     assert outcome.timed_out is False
     assert "line one" in outcome.tail
+
+
+class _FakeEgress:
+    def __init__(self) -> None:
+        self.sidecar_id = "sidecar123"
+        self.network_id = "network123"
+        self.cleaned = 0
+
+    def cleanup(self):
+        self.cleaned += 1
+        return []
+
+
+def test_start_restricted_policy_attaches_to_sidecar(monkeypatch) -> None:
+    from openhands.workspace.docker.network_policy import WorkspaceNetworkPolicy
+
+    calls: list[list[str]] = []
+    egress = _FakeEgress()
+
+    def fake_run(argv, **kwargs):
+        calls.append(argv)
+        result = RecordedRun()
+        if argv[:2] == ["docker", "run"]:
+            result.stdout = "container123\n"
+        return result
+
+    monkeypatch.setattr(workspace_module, "_run", fake_run)
+    monkeypatch.setattr(
+        workspace_module, "docker_image_exists", lambda image, **kw: True
+    )
+    monkeypatch.setattr(workspace_module, "_is_running", lambda cid, **kw: True)
+    monkeypatch.setattr(
+        workspace_module, "start_egress_sidecar", lambda policy, **kw: egress
+    )
+    monkeypatch.setattr(
+        workspace_module,
+        "docker_network_gateway",
+        lambda network="bridge", **kw: "172.18.0.1",
+    )
+
+    ws = DockerContainerWorkspace.start(
+        image="example/image:tag",
+        network_policy=WorkspaceNetworkPolicy(mode="no-network"),
+        host_alias="172.17.0.1",
+    )
+    run_argv = next(argv for argv in calls if argv[:2] == ["docker", "run"])
+    assert "--add-host" not in run_argv
+    assert run_argv[run_argv.index("--network") + 1] == "container:sidecar123"
+    assert "--cap-drop" in run_argv
+    assert ws.gateway_ip == "172.18.0.1"
+
+    ws.cleanup()
+    assert egress.cleaned == 1
+
+
+def test_policy_with_rollout_manager_endpoint_adds_exact_tcp_exception() -> None:
+    from ipaddress import ip_network
+
+    from benchmarks.utils.harnesses.runner import (
+        policy_with_rollout_manager_endpoint,
+    )
+    from openhands.workspace.docker.network_policy import WorkspaceNetworkPolicy
+
+    policy = WorkspaceNetworkPolicy(mode="no-network")
+    updated = policy_with_rollout_manager_endpoint(policy, "172.17.0.1", 43123)
+    endpoint = updated.infrastructure_endpoints[0]
+    assert endpoint.destination == ip_network("172.17.0.1/32")
+    assert endpoint.protocol == "tcp"
+    assert endpoint.ports == (43123,)
+    # Public mode applies no policy and must not gain an exception.
+    public = WorkspaceNetworkPolicy(mode="public")
+    assert policy_with_rollout_manager_endpoint(public, "172.17.0.1", 1) is public
+
+
+def test_rollout_bind_host_without_workspace(monkeypatch) -> None:
+    from benchmarks.utils.harnesses import runner as runner_module
+    from benchmarks.utils.harnesses.config import HarnessConfig
+
+    monkeypatch.setattr(runner_module, "docker_network_gateway", lambda: "172.17.0.1")
+    assert (
+        runner_module.rollout_bind_host_without_workspace(HarnessConfig())
+        == "172.17.0.1"
+    )
+    assert (
+        runner_module.rollout_bind_host_without_workspace(
+            HarnessConfig(rollout_bind_host="192.0.2.10")
+        )
+        == "192.0.2.10"
+    )
+    monkeypatch.setattr(runner_module, "docker_network_gateway", lambda: None)
+    with pytest.raises(Exception, match="rollout-bind-host"):
+        runner_module.rollout_bind_host_without_workspace(HarnessConfig())

@@ -22,6 +22,7 @@ import os
 import re
 import shlex
 from dataclasses import dataclass, field
+from ipaddress import IPv4Network
 from pathlib import Path
 from typing import Any
 
@@ -58,10 +59,17 @@ from benchmarks.utils.harnesses.streamline import (
     build_streamlined_lite,
     streamline_history,
 )
-from benchmarks.utils.harnesses.workspace import DockerContainerWorkspace
+from benchmarks.utils.harnesses.workspace import (
+    DockerContainerWorkspace,
+    docker_network_gateway,
+)
 from benchmarks.utils.models import EvalInstance
 from benchmarks.utils.patch_utils import remove_files_from_patch
 from openhands.sdk.llm import LLM, Metrics
+from openhands.workspace.docker.network_policy import (
+    AllowedEndpoint,
+    WorkspaceNetworkPolicy,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -268,6 +276,8 @@ def run_harness_instance(
     config: HarnessConfig,
     llm: LLM,
     judge: ExecutionBasedJudge | None = None,
+    manager: RolloutManager | None = None,
+    proxy_host: str | None = None,
 ) -> HarnessRunResult:
     """Run one harness attempt and return the patch plus history payload."""
     instance = request.instance
@@ -326,19 +336,23 @@ def run_harness_instance(
         logs_dir, f"{instance_id}.attempt{request.attempt}.rollout-manager.log"
     )
 
-    manager = _start_rollout_manager(
-        workspace=workspace,
-        config=config,
-        instance_id=instance_id,
-        attempt=request.attempt,
-        output_path=rollout_export,
-        log_path=rollout_log,
-        upstream_url=upstream_url,
-        upstream_api_key=upstream_api_key,
-        upstream_model=upstream_model,
-        harness_name=config.name,
-        harness_version=config.version,
-    )
+    if manager is None:
+        manager = _start_rollout_manager(
+            workspace=workspace,
+            config=config,
+            instance_id=instance_id,
+            attempt=request.attempt,
+            output_path=rollout_export,
+            log_path=rollout_log,
+            upstream_url=upstream_url,
+            upstream_api_key=upstream_api_key,
+            upstream_model=upstream_model,
+            harness_name=config.name,
+            harness_version=config.version,
+        )
+        manager_host = workspace.host_alias
+    else:
+        manager_host = proxy_host or manager.config.host
 
     run_record: dict[str, Any] = {}
     try:
@@ -346,7 +360,7 @@ def run_harness_instance(
             workspace,
             config,
             installed,
-            proxy_url=f"http://{workspace.host_alias}:{manager.port}",
+            proxy_url=f"http://{manager_host}:{manager.port}",
             harness_model=harness_model,
             instruction=request.instruction,
             max_turns=max_turns,
@@ -526,6 +540,115 @@ def env_from_setup_commands(commands: list[str] | None) -> dict[str, str]:
 # ---------------------------------------------------------------------------
 # rollout manager
 # ---------------------------------------------------------------------------
+
+
+def rollout_bind_host_without_workspace(config: HarnessConfig) -> str:
+    """Pick a host interface before the task container exists.
+
+    The explicit ``rollout_bind_host`` wins. Otherwise use the Docker bridge
+    gateway, which is resolvable from the restricted sidecar namespace as a
+    host address; never fall back to ``0.0.0.0`` for a restricted run because
+    that would publish the unauthenticated capture proxy on every interface.
+    """
+    if config.rollout_bind_host:
+        return config.rollout_bind_host
+    gateway = docker_network_gateway()
+    if gateway:
+        return gateway
+    raise RolloutManagerError(
+        "cannot determine a container-reachable host interface for the "
+        "rollout manager; pass --rollout-bind-host"
+    )
+
+
+def rollout_manager_endpoint(host: str, port: int) -> AllowedEndpoint:
+    """Build the exact infrastructure exception for a rollout manager."""
+    try:
+        destination = IPv4Network(f"{host}/32")
+    except ValueError as exc:
+        raise RolloutManagerError(
+            f"rollout manager must bind to an IPv4 address reachable by the "
+            f"task container, got {host!r}"
+        ) from exc
+    return AllowedEndpoint(
+        destination=destination,
+        protocol="tcp",
+        ports=(port,),
+        description="harness-rollout-manager",
+    )
+
+
+def policy_with_rollout_manager_endpoint(
+    policy: WorkspaceNetworkPolicy,
+    host: str,
+    port: int,
+) -> WorkspaceNetworkPolicy:
+    """Add the exact rollout-manager endpoint as an infrastructure exception."""
+    if not policy.requires_sidecar:
+        return policy
+    endpoint = rollout_manager_endpoint(host, port)
+    return policy.model_copy(
+        update={
+            "infrastructure_endpoints": (
+                *policy.infrastructure_endpoints,
+                endpoint,
+            )
+        }
+    )
+
+
+def prepare_rollout_manager(
+    *,
+    instance_id: str,
+    attempt: int,
+    output_dir: str,
+    config: HarnessConfig,
+    llm: LLM,
+) -> tuple[RolloutManager, str]:
+    """Start one capture proxy before the restricted task container exists.
+
+    Returns ``(manager, host)``. The caller must stop the manager if it cannot
+    finish starting the workspace.
+    """
+    upstream_url, upstream_api_key, upstream_model, _harness_model = (
+        upstream_credentials(llm, config)
+    )
+    rollout_dir = os.path.join(output_dir, "rollout")
+    logs_dir = os.path.join(output_dir, "logs")
+    os.makedirs(rollout_dir, exist_ok=True)
+    os.makedirs(logs_dir, exist_ok=True)
+    output_path = os.path.join(rollout_dir, f"{instance_id}.attempt{attempt}.json")
+    log_path = os.path.join(
+        logs_dir, f"{instance_id}.attempt{attempt}.rollout-manager.log"
+    )
+    bind_host = rollout_bind_host_without_workspace(config)
+    manager = RolloutManager(
+        RolloutManagerConfig(
+            upstream_base_url=upstream_url,
+            session_id=f"{instance_id}-attempt{attempt}",
+            output_path=output_path,
+            log_path=log_path,
+            upstream_api_key=upstream_api_key,
+            model=upstream_model,
+            metadata={
+                "instance_id": instance_id,
+                "attempt": attempt,
+                "harness": config.name,
+                "harness_version": config.version,
+                "upstream_model": upstream_model,
+            },
+            exclude_request_classes=config.exclude_request_classes,
+            request_params=config.request_params,
+            log_upstream_requests=config.rollout_log_upstream,
+            log_upstream_max_chars=config.rollout_log_upstream_max_chars,
+            request_timeout_sec=config.rollout_request_timeout_sec,
+            finish_wait_sec=config.rollout_finish_timeout_sec,
+            start_timeout_sec=config.rollout_start_timeout_sec,
+            host=bind_host,
+        )
+    )
+    manager.start()
+    return manager, bind_host
 
 
 def rollout_bind_host(

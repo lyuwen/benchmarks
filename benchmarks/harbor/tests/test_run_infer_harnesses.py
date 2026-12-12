@@ -78,15 +78,16 @@ def test_harness_preflight_accepts_public_task_with_base_commit(
     evaluator._validate_task_capabilities()
 
 
-def test_harness_preflight_rejects_no_network_agent(tmp_path: Path) -> None:
+def test_harness_preflight_accepts_no_network_agent(tmp_path: Path) -> None:
     dataset = tmp_path / "dataset"
     write_task(
         dataset, "offline", task_toml=_base_commit_task_toml(agent_network="no-network")
     )
     evaluator = _harness_evaluation(tmp_path, dataset)
     evaluator.prepare_instances()
-    with pytest.raises(HarborTaskError, match="public agent networking"):
-        evaluator._validate_task_capabilities()
+    # The restricted path adds the rollout-manager endpoint as an
+    # infrastructure exception instead of requiring public networking.
+    evaluator._validate_task_capabilities()
 
 
 def test_harness_preflight_rejects_missing_base_commit(tmp_path: Path) -> None:
@@ -228,3 +229,50 @@ def test_harness_parser_has_harness_args() -> None:
     assert args.harness == "deepseek-harness"
     assert args.tasks_path == "/tmp/tasks"
     assert args.workspace == "docker"
+
+
+def test_harness_network_hook_returns_manager_endpoint_and_cleans_up(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from ipaddress import ip_network
+
+    import benchmarks.harbor.run_infer_harnesses as module
+    from openhands.workspace.docker.network_policy import AllowedEndpoint
+
+    dataset = tmp_path / "dataset"
+    write_task(dataset, "task-a", task_toml=_base_commit_task_toml())
+    evaluator = _harness_evaluation(tmp_path, dataset)
+    evaluator.prepare_instances()
+    task = evaluator._task_set.tasks[0]  # type: ignore[union-attr]
+    instance = EvalInstance(id=task.id, data=task.to_instance_data())
+
+    class FakeManager:
+        port = 43123
+        stopped = 0
+
+        def stop(self):
+            self.stopped += 1
+
+    manager = FakeManager()
+    endpoint = AllowedEndpoint(
+        destination=ip_network("172.17.0.1/32"), protocol="tcp", ports=(43123,)
+    )
+    monkeypatch.setattr(
+        module,
+        "prepare_rollout_manager",
+        lambda **kwargs: (manager, "172.17.0.1"),
+    )
+    monkeypatch.setattr(module, "rollout_manager_endpoint", lambda host, port: endpoint)
+
+    endpoints, hosts = evaluator._prepare_network_infrastructure(task, instance)
+    assert endpoints == (endpoint,)
+    assert hosts == {}
+    evaluator._cleanup_network_infrastructure(instance)
+    assert manager.stopped == 1
+
+
+def test_harness_skips_provider_endpoint_egress(tmp_path: Path) -> None:
+    dataset = tmp_path / "dataset"
+    write_task(dataset, "task-a", task_toml=_base_commit_task_toml())
+    evaluator = _harness_evaluation(tmp_path, dataset)
+    assert evaluator._include_provider_egress() is False

@@ -23,6 +23,15 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
+from openhands.workspace.docker.egress_runtime import (
+    EgressRuntime,
+    start_egress_sidecar,
+)
+from openhands.workspace.docker.network_policy import (
+    WorkspaceNetworkPolicy,
+    policy_from_env,
+)
+
 
 logger = logging.getLogger(__name__)
 
@@ -133,6 +142,7 @@ class DockerContainerWorkspace:
         gateway_ip: str | None,
         docker_bin: str = DEFAULT_DOCKER_BIN,
         owns_container: bool = True,
+        egress: EgressRuntime | None = None,
     ) -> None:
         self.image = image
         self.container_name = container_name
@@ -142,6 +152,7 @@ class DockerContainerWorkspace:
         self.gateway_ip = gateway_ip
         self.docker_bin = docker_bin
         self._owns_container = owns_container
+        self._egress = egress
         self._cleaned_up = False
 
     # -------------------- lifecycle ---------------------------------------
@@ -156,8 +167,15 @@ class DockerContainerWorkspace:
         bind_volumes: list[str] | None = None,
         docker_bin: str = DEFAULT_DOCKER_BIN,
         start_timeout: float = CONTAINER_START_TIMEOUT_SEC,
+        network_policy: WorkspaceNetworkPolicy | None = None,
+        host_alias: str | None = None,
     ) -> "DockerContainerWorkspace":
-        """Create and start a long-lived container from ``image``."""
+        """Create and start a long-lived container from ``image``.
+
+        A non-public policy starts the SDK egress sidecar and attaches this
+        plain task container to its namespace. The container has no agent
+        server, so the sidecar publishes no host port.
+        """
         if not docker_image_exists(image, docker_bin=docker_bin):
             if not pull_missing:
                 raise WorkspaceError(
@@ -166,16 +184,35 @@ class DockerContainerWorkspace:
                 )
             docker_pull(image, docker_bin=docker_bin)
 
+        policy = network_policy or policy_from_env()
+        egress: EgressRuntime | None = None
+        if policy.requires_sidecar:
+            try:
+                egress = start_egress_sidecar(policy, host_port=None)
+            except Exception as exc:
+                raise WorkspaceError(
+                    f"Failed to start egress sidecar for {policy.mode!r}: {exc}"
+                ) from exc
+
         name = f"harness-{uuid.uuid4().hex[:12]}"
-        argv = [
-            docker_bin,
-            "run",
-            "-d",
-            "--name",
-            name,
-            "--add-host",
-            "host.docker.internal:host-gateway",
-        ]
+        argv = [docker_bin, "run", "-d", "--name", name]
+        if egress is None:
+            argv.extend(["--add-host", "host.docker.internal:host-gateway"])
+        else:
+            # The sidecar owns the network namespace; capability drops keep the
+            # workload from rewriting the rules from inside.
+            argv.extend(
+                [
+                    "--network",
+                    f"container:{egress.sidecar_id}",
+                    "--cap-drop",
+                    "NET_ADMIN",
+                    "--cap-drop",
+                    "NET_RAW",
+                    "--security-opt",
+                    "no-new-privileges=true",
+                ]
+            )
         for volume in bind_volumes or []:
             argv.extend(["-v", volume])
         argv.extend(["--entrypoint", "sleep", image, "infinity"])
@@ -183,12 +220,16 @@ class DockerContainerWorkspace:
         logger.info("Starting task container %s from %s", name, image)
         result = _run(argv, timeout=300)
         if result.returncode != 0:
+            if egress is not None:
+                egress.cleanup()
             raise WorkspaceError(
                 f"Failed to start task container from {image}: "
                 f"{(result.stderr or '').strip()[:2000]}"
             )
         container_id = (result.stdout or "").strip()
         if not container_id:
+            if egress is not None:
+                egress.cleanup()
             raise WorkspaceError(f"Docker did not return a container id for {image}")
 
         deadline = time.monotonic() + start_timeout
@@ -201,22 +242,30 @@ class DockerContainerWorkspace:
         if not running:
             logs = _container_logs(container_id, docker_bin=docker_bin)
             _remove_container(container_id, docker_bin=docker_bin)
+            if egress is not None:
+                egress.cleanup()
             raise WorkspaceError(
                 f"Task container from {image} exited during startup.\n"
                 f"Last container log lines:\n{logs}"
             )
 
-        gateway = docker_network_gateway(docker_bin=docker_bin)
+        if egress is not None:
+            assert egress.network_id is not None
+            gateway = docker_network_gateway(egress.network_id, docker_bin=docker_bin)
+        else:
+            gateway = docker_network_gateway(docker_bin=docker_bin)
         workspace = cls(
             image=image,
             container_name=name,
             container_id=container_id,
             working_dir=working_dir,
-            host_alias=gateway or DEFAULT_LINUX_BRIDGE_GATEWAY,
+            host_alias=host_alias or gateway or DEFAULT_LINUX_BRIDGE_GATEWAY,
             gateway_ip=gateway,
             docker_bin=docker_bin,
+            egress=egress,
         )
-        workspace.host_alias = workspace.resolve_host_alias()
+        if host_alias is None:
+            workspace.host_alias = workspace.resolve_host_alias()
         logger.info(
             "Task container %s (%s) ready; host alias %s",
             name,
@@ -293,6 +342,9 @@ class DockerContainerWorkspace:
         if not self._owns_container:
             return
         _remove_container(self.container_id, docker_bin=self.docker_bin)
+        if self._egress is not None:
+            self._egress.cleanup()
+            self._egress = None
 
     def __enter__(self) -> "DockerContainerWorkspace":
         return self
