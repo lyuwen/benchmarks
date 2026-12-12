@@ -676,12 +676,12 @@ def test_plain_harness_container_gets_only_exact_infrastructure_port(
             host_alias=gateway,
             start_timeout=120,
         )
-        allowed = workspace.execute_command(
-            f"bash -lc 'timeout 5 bash -c \"exec 3<>/dev/tcp/{gateway}/{allowed_port}\" && echo ALLOWED'",
+        allowed = workspace.execute_argv(
+            ["sh", "-c", f"nc -z -w 5 {gateway} {allowed_port} && echo ALLOWED"],
             timeout=30,
         )
-        blocked = workspace.execute_command(
-            f"bash -lc 'timeout 5 bash -c \"exec 3<>/dev/tcp/{gateway}/{blocked_port}\" && echo BLOCKED'",
+        blocked = workspace.execute_argv(
+            ["sh", "-c", f"nc -z -w 5 {gateway} {blocked_port} && echo BLOCKED"],
             timeout=30,
         )
         assert "ALLOWED" in allowed.stdout

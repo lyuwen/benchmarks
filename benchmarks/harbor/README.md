@@ -166,13 +166,14 @@ The one supported workspace backend is local Docker (`--workspace docker`);
    through the sidecar). A host `OH_NETWORK_MODE` must agree with the task when
    set; an invalid/conflicting configuration fails the run before workers
    start. Because the in-container agent server performs the model calls, a
-   `no-network` task whose configured LLM base URL is **public** is promoted to
-   a `static-allowlist` policy covering exactly that endpoint (and the hostname
-   is pinned with `--add-host`, since sidecar modes drop Docker's embedded
-   DNS); an LLM endpoint inside the internal `10.0.0.0/8` baseline needs no
-   exception. The task's `network_mode` remains `no-network` for provenance;
-   the effective policy mode and allowlisted endpoint count are recorded. The resolved mode and rendered policy digest are persisted in
-   `metadata.json` (run level) and in each trial's `effective_settings`. A
+   `no-network` task whose configured LLM base URL is outside the internal
+   baseline keeps mode `no-network` and records the exact provider IP/port as an
+   `infrastructure_endpoints` exception (the effective mode is not widened to
+   `static-allowlist`). The provider hostname is pinned in `/etc/hosts` even
+   when every address is inside `10.0.0.0/8`, because the sidecar blocks Docker's
+   embedded DNS — routing coverage and name resolution are separate. The
+   resolved mode and rendered policy digest are persisted in `metadata.json`
+   (run level) and in each trial's `effective_settings`. A
    **shared** verifier inherits the agent container's policy; a task that
    explicitly requires a different verifier policy must use
    `environment_mode = "separate"` (the verifier sandbox honors
@@ -328,9 +329,14 @@ uv run harbor-infer-harnesses .llm_config/model.json \
 ```
 
 Constraints: the task must declare `[metadata].base_commit_hash` (SWE-style git
-baseline used to reset the checkout and extract a patch), and its agent network
-mode must be `public` because the harness reaches the rollout-manager proxy on
-the host. The harness distribution is cached on the host
+baseline used to reset the checkout and extract a patch). Non-public agent
+network modes are supported: the host-side rollout manager is started before
+the restricted task container, and its exact IPv4 address/TCP port is added to
+the task policy as `infrastructure_endpoints` (the provider's upstream
+connection stays on the host and is not allowlisted inside the container).
+Standalone `swebench-infer-harnesses` / `swerebenchv2-infer-harnesses` apply the
+same `OH_NETWORK_MODE` policy to their plain task containers. The harness
+distribution is cached on the host
 (`HARNESS_DIST_CACHE_DIR`, default `~/.cache/openhands-benchmarks/harness-dist`)
 and `--harness-dist-mode mount` can bind-mount it for large local runs.
 
@@ -407,7 +413,7 @@ Later dataset gates (not part of the initial delivery):
 | Gate | Status |
 |---|---|
 | DeepSWE | Supported by the loader and runner (all 113 tasks load: separate verifier, baked `tests/Dockerfile`, collect hook, named rewards, artifact handoff, `no-network` agent + verifier). Remaining before claiming parity: the DeepSWE dataset profile (`-1` crash sentinel → verifier error, git-finalize before collect, oracle/no-op parity vs pinned Pier). |
-| SWE-bench Pro V2 | Loader: 642/642 tasks (`schema_version` 1.4, prebuilt `ghcr.io/scaleapi/swe-bench_pro-v2` images, shared verifier, `artifacts`/collect hooks empty). The config asks for `agent=no-network` + `verifier=public`; the hermetic verifier scripts run under `--allow-shared-verifier-network-mismatch` (or use a separate verifier sandbox for exact phase networking). Remaining for parity: oracle/no-op gate against the locked re-grader (fresh-sandbox patch replay), and a real-image smoke. The blackbox-harness entry point does not apply (it needs public agent networking). |
+| SWE-bench Pro V2 | Loader: 642/642 tasks (`schema_version` 1.4, prebuilt `ghcr.io/scaleapi/swe-bench_pro-v2` images, shared verifier, `artifacts`/collect hooks empty). The config asks for `agent=no-network` + `verifier=public`; the hermetic verifier scripts run under `--allow-shared-verifier-network-mismatch` (or use a separate verifier sandbox for exact phase networking). Remaining for parity: oracle/no-op gate against the locked re-grader (fresh-sandbox patch replay), and a real-image smoke. Blackbox harnesses can run the `no-network` agent phase using the same shared-verifier opt-in; the rollout-manager host endpoint is the only in-container exception. |
 | Converted MiMo Code / Terminal | Loader/workspace support exists (schema 1.4, workdir, healthcheck, verifier user); compare a sample against the reference job before claiming parity. |
 
 Parity comparisons must replay the same known submission (oracle / no-op /
