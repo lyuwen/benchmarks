@@ -404,13 +404,13 @@ class SWEBenchEvaluation(Evaluation):
         )
         return repo_path
 
-    # ---- Hook: evaluate one instance ---------------------------------------------
-    def evaluate_instance(
-        self, instance: EvalInstance, workspace: RemoteWorkspace
-    ) -> EvalOutput:
-        """
-        Create conversation, run agent, collect history and git patch.
-        Do not write files here; just return EvalOutput.
+    # ---- Hook: build the agent ---------------------------------------------------
+    def build_agent(self) -> Agent:
+        """Build the agent whose tool set the benchmark exposes to the model.
+
+        Kept separate from ``evaluate_instance`` so variants that only change the
+        tools available to the model (e.g. the no-think/no-task-tracker entry
+        point) reuse the rest of the SWE-bench pipeline unchanged.
         """
         if self.use_legacy_tools:
             tools = get_legacy_tools(
@@ -422,7 +422,7 @@ class SWEBenchEvaluation(Evaluation):
                 # Disable browser tools in CLI mode
                 enable_browser=False,
             )
-        agent = Agent(
+        return Agent(
             llm=self.metadata.llm,
             tools=tools,
             system_prompt_kwargs={"cli_mode": True},
@@ -435,6 +435,17 @@ class SWEBenchEvaluation(Evaluation):
             # EvalMetadata.
             # security_analyzer=LLMSecurityAnalyzer(),
         )
+
+    # ---- Hook: evaluate one instance ---------------------------------------------
+    def evaluate_instance(
+        self, instance: EvalInstance, workspace: RemoteWorkspace
+    ) -> EvalOutput:
+        """
+        Create conversation, run agent, collect history and git patch.
+        Do not write files here; just return EvalOutput.
+        """
+        agent = self.build_agent()
+        tools = agent.tools
 
         assert isinstance(workspace, RemoteWorkspace)
 
@@ -573,7 +584,16 @@ class SWEBenchEvaluation(Evaluation):
         return out
 
 
-def main() -> None:
+def main(
+    evaluator_cls: type[SWEBenchEvaluation] = SWEBenchEvaluation,
+) -> None:
+    """Parse CLI args and run the SWE-bench evaluation.
+
+    Args:
+        evaluator_cls: Evaluation class to instantiate. Variants that only change
+            the agent (e.g. the restricted-tool entry point) subclass
+            ``SWEBenchEvaluation`` and pass it here so the CLI stays identical.
+    """
     prompt_dir = (Path(__file__).parent / "prompts").resolve()
     # choices = [str(p.relative_to(Path.cwd())) for p in prompt_dir.glob("*.j2")]
     choices = [str(p.resolve()) for p in prompt_dir.glob("*.j2")]
@@ -679,7 +699,7 @@ def main() -> None:
     )
 
     # Run orchestrator with a simple JSONL writer
-    evaluator = SWEBenchEvaluation(
+    evaluator = evaluator_cls(
         metadata=metadata,
         num_workers=args.num_workers,
         use_legacy_tools=args.use_legacy_tools,

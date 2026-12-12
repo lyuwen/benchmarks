@@ -71,6 +71,24 @@ uv run swebench-infer path/to/llm_config.json \
     --workspace docker
 ```
 
+### Restricted tool set (no think / no task tracker)
+
+`run_infer-notask-nothink.py` is a drop-in variant of `run_infer.py` that gives
+the model only the legacy `str_replace_editor` and `execute_bash` tools plus the
+built-in finish tool. The task-tracker tool bundled by `get_legacy_tools` and
+the built-in think tool are both omitted. Everything else (images, checkout,
+judge, history export) is shared with `run_infer.py`; it mirrors the
+`run_infer-no-think-no-task.py` variants in the other task directories.
+
+```bash
+uv run python -m benchmarks.swebench.run_infer-notask-nothink \
+    .llm_config/model.json \
+    --dataset princeton-nlp/SWE-bench_Verified \
+    --split test \
+    --workspace docker \
+    --judge swebench
+```
+
 ### Remote Workspace (Scalable Cloud Evaluation)
 
 Remote workspace enables running evaluations at scale by using a cloud-based runtime API to provision containers. This is ideal for large-scale benchmark runs with high parallelization.
