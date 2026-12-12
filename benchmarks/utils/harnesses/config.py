@@ -440,7 +440,7 @@ def add_harness_args(parser: ArgumentParser) -> None:
         help=(
             "Render --harness-memory-file as a Jinja template with the task "
             "context (instance, repo_path, base_commit, ...). 'auto' (default) "
-            "renders .j2/.jinja files and files containing {{ }} / {% %}; "
+            "renders .j2/.jinja files and files containing {{ }} / {%% %%}; "
             "'off' installs the file verbatim."
         ),
     )

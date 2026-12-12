@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import List, cast
+from typing import Any, List, cast
 
 from pydantic import Field, PrivateAttr
 
@@ -57,6 +57,7 @@ from benchmarks.utils.harnesses.llm_config import build_harness_config
 from benchmarks.utils.harnesses.runner import (
     RolloutManager,
     env_from_setup_commands,
+    network_policy_provenance,
     policy_with_rollout_manager_endpoint,
     prepare_rollout_manager,
 )
@@ -82,6 +83,7 @@ class SWEBenchHarnessEvaluation(SWEBenchEvaluation):
     _prepared_managers: dict[str, tuple[RolloutManager, str]] = PrivateAttr(
         default_factory=dict
     )
+    _prepared_policies: dict[str, dict[str, Any]] = PrivateAttr(default_factory=dict)
 
     _prepared_managers: dict[str, tuple[RolloutManager, str]] = PrivateAttr(
         default_factory=dict
@@ -143,6 +145,11 @@ class SWEBenchHarnessEvaluation(SWEBenchEvaluation):
             manager.stop()
             raise
         self._prepared_managers[instance.id] = (manager, manager_host)
+        self._prepared_policies[instance.id] = network_policy_provenance(
+            policy,
+            rollout_manager_host=manager_host,
+            rollout_manager_port=manager.port,
+        )
         try:
             for cmd in self.metadata.env_setup_commands or []:
                 result = workspace.execute_command(cmd)
@@ -157,6 +164,7 @@ class SWEBenchHarnessEvaluation(SWEBenchEvaluation):
             workspace.cleanup()
             manager.stop()
             self._prepared_managers.pop(instance.id, None)
+            self._prepared_policies.pop(instance.id, None)
             raise
         return cast(RemoteWorkspace, workspace)
 
@@ -173,6 +181,7 @@ class SWEBenchHarnessEvaluation(SWEBenchEvaluation):
             workspace_path=workspace.working_dir,
         )
         prepared = self._prepared_managers.pop(instance.id, None)
+        policy_provenance = self._prepared_policies.pop(instance.id, None)
         manager, manager_host = prepared if prepared is not None else (None, None)
         try:
             result = run_harness_instance(
@@ -204,7 +213,11 @@ class SWEBenchHarnessEvaluation(SWEBenchEvaluation):
         return EvalOutput(
             instance_id=instance.id,
             attempt=self.current_attempt,
-            test_result={"git_patch": result.git_patch},
+            test_result=(
+                {"git_patch": result.git_patch, "network_policy": policy_provenance}
+                if policy_provenance is not None
+                else {"git_patch": result.git_patch}
+            ),
             instruction=result.instruction,
             error=None,
             history=[],

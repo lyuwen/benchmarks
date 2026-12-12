@@ -620,3 +620,32 @@ def test_untracked_artifact_is_not_committed_by_patch_collection(
     assert "artifact" not in patch
     assert _git(repo, "diff", "--name-only", base, "HEAD") == "tracked.py"
     assert artifact.read_text(encoding="utf-8") == "binary artifact\n"
+
+
+def test_network_policy_provenance_records_effective_endpoints() -> None:
+    from ipaddress import ip_network
+
+    from openhands.workspace.docker.network_policy import (
+        AllowedEndpoint,
+        WorkspaceNetworkPolicy,
+    )
+
+    endpoint = AllowedEndpoint(
+        destination=ip_network("172.17.0.1/32"),
+        protocol="tcp",
+        ports=(43123,),
+        description="harness-rollout-manager",
+    )
+    policy = WorkspaceNetworkPolicy(
+        mode="no-network", infrastructure_endpoints=(endpoint,)
+    )
+    provenance = runner.network_policy_provenance(
+        policy,
+        rollout_manager_host="172.17.0.1",
+        rollout_manager_port=43123,
+    )
+    assert provenance["mode"] == "no-network"
+    assert provenance["policy_digest"]
+    assert provenance["allowed_endpoint_count"] == 0
+    assert provenance["infrastructure_endpoints"][0]["protocol"] == "tcp"
+    assert provenance["rollout_manager"] == {"host": "172.17.0.1", "port": 43123}

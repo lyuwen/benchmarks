@@ -70,6 +70,10 @@ from openhands.workspace.docker.network_policy import (
     AllowedEndpoint,
     WorkspaceNetworkPolicy,
 )
+from openhands.workspace.docker.nftables_renderer import (
+    policy_digest,
+    render_rules,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -576,6 +580,35 @@ def rollout_manager_endpoint(host: str, port: int) -> AllowedEndpoint:
         ports=(port,),
         description="harness-rollout-manager",
     )
+
+
+def network_policy_provenance(
+    policy: WorkspaceNetworkPolicy,
+    *,
+    rollout_manager_host: str,
+    rollout_manager_port: int,
+) -> dict[str, Any]:
+    """Describe the effective per-instance egress policy for history output.
+
+    The run-level metadata is written before a rollout manager exists, so this
+    per-instance record is the authoritative source for the infrastructure
+    exception and rendered digest actually used by the container.
+    """
+    return {
+        "mode": policy.mode,
+        "policy_digest": (
+            policy_digest(render_rules(policy)) if policy.requires_sidecar else None
+        ),
+        "allowed_endpoint_count": len(policy.allowed_endpoints),
+        "infrastructure_endpoints": [
+            endpoint.model_dump(mode="json")
+            for endpoint in policy.infrastructure_endpoints
+        ],
+        "rollout_manager": {
+            "host": rollout_manager_host,
+            "port": rollout_manager_port,
+        },
+    }
 
 
 def policy_with_rollout_manager_endpoint(
