@@ -71,14 +71,13 @@ def _harness_unsupported(task: HarborTask) -> str | None:
     """Return why this task cannot run a blackbox harness, or None.
 
     Non-public agent networking is supported: the rollout-manager endpoint is
-    added to the task's policy as an exact infrastructure exception. Verifier
-    phase/network validation still happens in HarborEvaluation.
+    added to the task's policy as an exact infrastructure exception. A declared
+    ``[metadata].base_commit_hash`` is preferred, but datasets such as
+    SWE-bench Pro omit it; the harness phase resolves the image's checked-out
+    HEAD as the baseline in that case. Verifier phase/network validation still
+    happens in HarborEvaluation.
     """
-    if task_base_commit(task) is None:
-        return (
-            "no [metadata].base_commit_hash; harness rollouts need a git "
-            "baseline to reset the checkout and extract a patch"
-        )
+    del task
     return None
 
 
@@ -168,23 +167,51 @@ class HarborHarnessEvaluation(HarborEvaluation):
     ) -> AgentPhase:
         del trial_dir
         settings = dict(self._trial_settings.get(instance.id, {}))
-        container_id = getattr(workspace, "container_id", None)
-        if not container_id:
-            raise RuntimeError("harness workspace has no running container")
-        workdir = str(
-            settings.get("workdir") or getattr(workspace, "working_dir", "/") or "/"
-        )
-        image = str(settings.get("image") or "")
-        base_commit = task_base_commit(task)
-        if base_commit is None:  # preflight guarantees this; keep runtime clear
-            raise HarborTaskError(
-                f"task {task.id!r} has no [metadata].base_commit_hash for a "
-                "harness rollout"
-            )
-
         prepared = self._prepared_managers.pop(instance.id, None)
         manager, manager_host = prepared if prepared is not None else (None, None)
         try:
+            container_id = getattr(workspace, "container_id", None)
+            if not container_id:
+                raise RuntimeError("harness workspace has no running container")
+            workdir = str(
+                settings.get("workdir") or getattr(workspace, "working_dir", "/") or "/"
+            )
+            image = str(settings.get("image") or "")
+            base_commit = task_base_commit(task)
+            if base_commit is None:
+                # SWE-bench Pro-style tasks omit [metadata].base_commit_hash and
+                # use /app or /testbed rather than relying on the image WORKDIR.
+                # Locate the repository and capture HEAD before the harness can
+                # modify the worktree.
+                discovered = workspace.execute_command(
+                    'for d in "$PWD" /app /testbed; do '
+                    'repo=$(git -C "$d" rev-parse --show-toplevel 2>/dev/null) '
+                    '&& { printf "%s" "$repo"; exit 0; }; done; exit 1',
+                    cwd=workdir,
+                )
+                repo_path = (discovered.stdout or "").strip()
+                if discovered.exit_code != 0 or not repo_path:
+                    raise HarborTaskError(
+                        f"task {task.id!r} has no [metadata].base_commit_hash "
+                        "and no git repository is readable at the image working "
+                        "directory, /app, or /testbed: "
+                        f"{(discovered.stderr or discovered.stdout).strip()[:1000]}"
+                    )
+                workdir = repo_path
+                head = workspace.execute_command("git rev-parse HEAD", cwd=workdir)
+                base_commit = (head.stdout or "").strip()
+                if head.exit_code != 0 or not base_commit:
+                    raise HarborTaskError(
+                        f"task {task.id!r} has no [metadata].base_commit_hash "
+                        "and its repository HEAD is not a readable git commit: "
+                        f"{(head.stderr or head.stdout).strip()[:1000]}"
+                    )
+                logger.info(
+                    "Resolved runtime harness base commit for %s from %s HEAD: %s",
+                    task.id,
+                    workdir,
+                    base_commit,
+                )
             adapter = DockerContainerWorkspace.attach(
                 image=image,
                 container_id=container_id,

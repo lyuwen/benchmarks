@@ -9,11 +9,11 @@ from typing import Any, cast
 
 import pytest
 
+from benchmarks.harbor.run_infer import task_base_commit
 from benchmarks.harbor.run_infer_harnesses import (
     HarborHarnessEvaluation,
     build_harbor_harness_parser,
 )
-from benchmarks.harbor.task import HarborTaskError
 from benchmarks.harbor.tests.conftest import write_task
 from benchmarks.utils.harnesses import HarnessConfig
 from benchmarks.utils.models import EvalInstance, EvalMetadata
@@ -91,13 +91,14 @@ def test_harness_preflight_accepts_no_network_agent(tmp_path: Path) -> None:
     evaluator._validate_task_capabilities()
 
 
-def test_harness_preflight_rejects_missing_base_commit(tmp_path: Path) -> None:
+def test_harness_preflight_accepts_missing_base_commit(tmp_path: Path) -> None:
     dataset = tmp_path / "dataset"
     write_task(dataset, "no-repo")
     evaluator = _harness_evaluation(tmp_path, dataset)
     evaluator.prepare_instances()
-    with pytest.raises(HarborTaskError, match="base_commit_hash"):
-        evaluator._validate_task_capabilities()
+    # SWE-bench Pro-style tasks resolve the baseline from the image HEAD at
+    # rollout time; the preflight no longer rejects them.
+    evaluator._validate_task_capabilities()
 
 
 def _phase_inputs(tmp_path: Path, task_toml: str):
@@ -536,3 +537,46 @@ def test_prepare_workspace_interrupt_still_releases_workspace_and_manager(
 
     assert workspace.cleaned == 1
     assert manager.stopped == 1
+
+
+def test_harness_agent_phase_resolves_runtime_base_commit(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import benchmarks.harbor.run_infer_harnesses as module
+
+    task_toml = (
+        'schema_version = "1.3"\n\n'
+        '[agent]\nnetwork_mode = "public"\n\n'
+        '[environment]\ndocker_image = "img"\n'
+    )
+    evaluator, task, instance, workspace = _phase_inputs(tmp_path, task_toml)
+    assert task_base_commit(task) is None
+
+    def fake_execute(command, **kwargs):
+        if "--show-toplevel" in command:
+            return SimpleNamespace(exit_code=0, stdout="/app", stderr="")
+        return SimpleNamespace(exit_code=0, stdout="abc123\n", stderr="")
+
+    workspace.execute_command = fake_execute
+    captured: dict[str, Any] = {}
+
+    def fake_run(request, **kwargs):
+        captured["base_commit"] = request.base_commit
+        captured["repo_path"] = request.repo_path
+        return _fake_result(
+            run={"exit_code": 0, "timed_out": False, "duration_seconds": 1.0}
+        )
+
+    monkeypatch.setattr(module, "run_harness_instance", fake_run)
+    monkeypatch.setattr(
+        module.DockerContainerWorkspace,
+        "attach",
+        staticmethod(lambda **kwargs: SimpleNamespace(host_alias="172.17.0.1")),
+    )
+
+    phase = evaluator._run_agent_phase(
+        task, cast(RemoteWorkspace, workspace), instance, "/tmp/trial"
+    )
+    assert phase.status == "completed"
+    assert captured["base_commit"] == "abc123"
+    assert captured["repo_path"] == "/app"
