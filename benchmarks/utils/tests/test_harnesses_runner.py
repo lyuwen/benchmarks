@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -500,3 +501,122 @@ def test_start_rollout_manager_passes_request_params(
     assert manager_config.host == "172.17.0.1"
     assert manager_config.log_upstream_requests == "full"
     assert manager_config.log_upstream_max_chars == 5000
+
+
+def test_untracked_project_memory_paths_skips_tracked_memory_files() -> None:
+    def result_for(command: str):
+        # AGENTS.md exists in the base commit; CLAUDE.md is new/untracked.
+        if "ls-files --error-unmatch" in command and "AGENTS.md" in command:
+            return command_result()
+        return command_result(exit_code=1)
+
+    workspace = FakeWorkspace(result_for=result_for)
+    untracked = runner._untracked_project_memory_paths(
+        cast(Any, workspace),
+        "/repo",
+        ["/repo/AGENTS.md", "/repo/CLAUDE.md"],
+    )
+    assert untracked == {"/repo/CLAUDE.md"}
+
+
+class _LocalGitWorkspace:
+    """Run harness git commands against a real local repository."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+
+    def execute_command(self, command: str, cwd=None, timeout=60.0):  # noqa: ANN001
+        result = subprocess.run(
+            ["bash", "-lc", command],
+            cwd=self.root,
+            text=True,
+            capture_output=True,
+            timeout=timeout,
+        )
+        return SimpleNamespace(
+            ok=result.returncode == 0,
+            exit_code=result.returncode,
+            stdout=result.stdout,
+            stderr=result.stderr,
+        )
+
+
+def _git(repo: Path, *args: str) -> str:
+    result = subprocess.run(
+        ["git", *args],
+        cwd=repo,
+        check=True,
+        text=True,
+        capture_output=True,
+    )
+    return result.stdout.strip()
+
+
+def test_tracked_project_memory_survives_baseline_artifact_exclusion(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    _git(repo, "config", "user.name", "Test")
+    _git(repo, "config", "user.email", "test@example.com")
+    memory_path = repo / "CLAUDE.md"
+    memory_path.write_text("original project memory\n", encoding="utf-8")
+    _git(repo, "add", "CLAUDE.md")
+    _git(repo, "commit", "-q", "-m", "base")
+    base = _git(repo, "rev-parse", "HEAD")
+
+    # Memory installation overwrites the tracked file; restoration puts the
+    # original content back before patch collection.
+    memory_path.write_text("installed harness memory\n", encoding="utf-8")
+    memory_path.write_text("original project memory\n", encoding="utf-8")
+
+    workspace = _LocalGitWorkspace(repo)
+    baseline = runner._untracked_project_memory_paths(
+        cast(Any, workspace), str(repo), [str(memory_path)]
+    )
+    assert baseline == set()
+
+    patch = runner.collect_patch(
+        cast(Any, workspace), str(repo), base, baseline_untracked=baseline
+    )
+
+    # The tracked file must not appear as a deletion or modification, and the
+    # committed tree must still contain the original content.
+    assert patch == ""
+    assert _git(repo, "diff", "--name-status", base, "HEAD") == ""
+    assert _git(repo, "show", "HEAD:CLAUDE.md") == "original project memory"
+
+
+def test_untracked_artifact_is_not_committed_by_patch_collection(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    _git(repo, "config", "user.name", "Test")
+    _git(repo, "config", "user.email", "test@example.com")
+    (repo / "tracked.py").write_text("x = 1\n", encoding="utf-8")
+    _git(repo, "add", "tracked.py")
+    _git(repo, "commit", "-q", "-m", "base")
+    base = _git(repo, "rev-parse", "HEAD")
+
+    artifact = repo / "build" / "out.so"
+    artifact.parent.mkdir()
+    artifact.write_text("binary artifact\n", encoding="utf-8")
+    (repo / "tracked.py").write_text("x = 2\n", encoding="utf-8")
+
+    workspace = _LocalGitWorkspace(repo)
+    patch = runner.collect_patch(
+        cast(Any, workspace),
+        str(repo),
+        base,
+        baseline_untracked={str(artifact)},
+    )
+
+    # The agent change is kept, while the image artifact is never committed
+    # into the base..HEAD diff used by Harbor's collect hooks.
+    assert "tracked.py" in patch
+    assert "artifact" not in patch
+    assert _git(repo, "diff", "--name-only", base, "HEAD") == "tracked.py"
+    assert artifact.read_text(encoding="utf-8") == "binary artifact\n"

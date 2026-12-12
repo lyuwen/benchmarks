@@ -295,8 +295,11 @@ def run_harness_instance(
         workspace, request.repo_path, request.base_commit
     )
     if memory is not None:
+        memory_baseline = _untracked_project_memory_paths(
+            workspace, request.repo_path, memory.project_paths
+        )
         _install_project_memory(workspace, memory)
-        baseline_untracked |= set(memory.project_paths)
+        baseline_untracked |= memory_baseline
 
     upstream_url, upstream_api_key, upstream_model, harness_model = (
         upstream_credentials(llm, config)
@@ -650,6 +653,36 @@ def prepare_repository(
             len(baseline),
         )
     return commit, baseline
+
+
+def _untracked_project_memory_paths(
+    workspace: DockerContainerWorkspace,
+    repo_path: str,
+    project_paths: list[str],
+) -> set[str]:
+    """Return project memory paths that are not tracked in the repository.
+
+    A project-root memory file can already exist as a tracked ``CLAUDE.md`` /
+    ``AGENTS.md``. It must not enter the baseline-untracked set: ``git rm
+    --cached`` would then turn the memory restoration into a committed deletion
+    of that file. Newly created (or pre-existing untracked) memory files still
+    need baseline filtering so their installed content never leaks into the
+    patch.
+    """
+    untracked: set[str] = set()
+    for path in project_paths:
+        relative = os.path.relpath(path, repo_path)
+        if relative == os.pardir or relative.startswith(os.pardir + os.sep):
+            untracked.add(path)
+            continue
+        tracked = _git(
+            workspace,
+            repo_path,
+            f"git ls-files --error-unmatch -- {shlex.quote(relative)}",
+        )
+        if not tracked.ok:
+            untracked.add(path)
+    return untracked
 
 
 def collect_patch(
