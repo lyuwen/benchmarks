@@ -186,93 +186,118 @@ class DockerContainerWorkspace:
 
         policy = network_policy or policy_from_env()
         egress: EgressRuntime | None = None
-        if policy.requires_sidecar:
-            try:
-                egress = start_egress_sidecar(policy, host_port=None)
-            except Exception as exc:
+        container_id: str | None = None
+        name: str | None = None
+        try:
+            if policy.requires_sidecar:
+                try:
+                    egress = start_egress_sidecar(policy, host_port=None)
+                except Exception as exc:
+                    raise WorkspaceError(
+                        f"Failed to start egress sidecar for {policy.mode!r}: {exc}"
+                    ) from exc
+
+            name = f"harness-{uuid.uuid4().hex[:12]}"
+            argv = [docker_bin, "run", "-d", "--name", name]
+            if egress is None:
+                argv.extend(["--add-host", "host.docker.internal:host-gateway"])
+            else:
+                # The sidecar owns the network namespace; capability drops keep
+                # the workload from rewriting the rules from inside.
+                argv.extend(
+                    [
+                        "--network",
+                        f"container:{egress.sidecar_id}",
+                        "--cap-drop",
+                        "NET_ADMIN",
+                        "--cap-drop",
+                        "NET_RAW",
+                        "--security-opt",
+                        "no-new-privileges=true",
+                    ]
+                )
+            for volume in bind_volumes or []:
+                argv.extend(["-v", volume])
+            argv.extend(["--entrypoint", "sleep", image, "infinity"])
+
+            logger.info("Starting task container %s from %s", name, image)
+            result = _run(argv, timeout=300)
+            if result.returncode != 0:
                 raise WorkspaceError(
-                    f"Failed to start egress sidecar for {policy.mode!r}: {exc}"
-                ) from exc
+                    f"Failed to start task container from {image}: "
+                    f"{(result.stderr or '').strip()[:2000]}"
+                )
+            container_id = (result.stdout or "").strip()
+            if not container_id:
+                raise WorkspaceError(
+                    f"Docker did not return a container id for {image}"
+                )
 
-        name = f"harness-{uuid.uuid4().hex[:12]}"
-        argv = [docker_bin, "run", "-d", "--name", name]
-        if egress is None:
-            argv.extend(["--add-host", "host.docker.internal:host-gateway"])
-        else:
-            # The sidecar owns the network namespace; capability drops keep the
-            # workload from rewriting the rules from inside.
-            argv.extend(
-                [
-                    "--network",
-                    f"container:{egress.sidecar_id}",
-                    "--cap-drop",
-                    "NET_ADMIN",
-                    "--cap-drop",
-                    "NET_RAW",
-                    "--security-opt",
-                    "no-new-privileges=true",
-                ]
-            )
-        for volume in bind_volumes or []:
-            argv.extend(["-v", volume])
-        argv.extend(["--entrypoint", "sleep", image, "infinity"])
-
-        logger.info("Starting task container %s from %s", name, image)
-        result = _run(argv, timeout=300)
-        if result.returncode != 0:
+            # Orphan recovery needs the workload that holds the sidecar's
+            # namespace, even if this process dies during the health wait.
             if egress is not None:
-                egress.cleanup()
-            raise WorkspaceError(
-                f"Failed to start task container from {image}: "
-                f"{(result.stderr or '').strip()[:2000]}"
-            )
-        container_id = (result.stdout or "").strip()
-        if not container_id:
-            if egress is not None:
-                egress.cleanup()
-            raise WorkspaceError(f"Docker did not return a container id for {image}")
+                egress.workspace_container_id = container_id
+                egress.write_manifest()
 
-        deadline = time.monotonic() + start_timeout
-        running = False
-        while time.monotonic() < deadline:
-            running = _is_running(container_id, docker_bin=docker_bin)
-            if running:
-                break
-            time.sleep(0.2)
-        if not running:
-            logs = _container_logs(container_id, docker_bin=docker_bin)
-            _remove_container(container_id, docker_bin=docker_bin)
-            if egress is not None:
-                egress.cleanup()
-            raise WorkspaceError(
-                f"Task container from {image} exited during startup.\n"
-                f"Last container log lines:\n{logs}"
-            )
+            deadline = time.monotonic() + start_timeout
+            running = False
+            while time.monotonic() < deadline:
+                running = _is_running(container_id, docker_bin=docker_bin)
+                if running:
+                    break
+                time.sleep(0.2)
+            if not running:
+                logs = _container_logs(container_id, docker_bin=docker_bin)
+                raise WorkspaceError(
+                    f"Task container from {image} exited during startup.\n"
+                    f"Last container log lines:\n{logs}"
+                )
 
-        if egress is not None:
-            assert egress.network_id is not None
-            gateway = docker_network_gateway(egress.network_id, docker_bin=docker_bin)
-        else:
-            gateway = docker_network_gateway(docker_bin=docker_bin)
-        workspace = cls(
-            image=image,
-            container_name=name,
-            container_id=container_id,
-            working_dir=working_dir,
-            host_alias=host_alias or gateway or DEFAULT_LINUX_BRIDGE_GATEWAY,
-            gateway_ip=gateway,
-            docker_bin=docker_bin,
-            egress=egress,
-        )
-        if host_alias is None:
-            workspace.host_alias = workspace.resolve_host_alias()
-        logger.info(
-            "Task container %s (%s) ready; host alias %s",
-            name,
-            container_id[:12],
-            workspace.host_alias,
-        )
-        return workspace
+            if egress is not None:
+                assert egress.network_id is not None
+                gateway = docker_network_gateway(
+                    egress.network_id, docker_bin=docker_bin
+                )
+            else:
+                gateway = docker_network_gateway(docker_bin=docker_bin)
+            workspace = cls(
+                image=image,
+                container_name=name,
+                container_id=container_id,
+                working_dir=working_dir,
+                host_alias=host_alias or gateway or DEFAULT_LINUX_BRIDGE_GATEWAY,
+                gateway_ip=gateway,
+                docker_bin=docker_bin,
+                egress=egress,
+            )
+            if host_alias is None:
+                workspace.host_alias = workspace.resolve_host_alias()
+            logger.info(
+                "Task container %s (%s) ready; host alias %s",
+                name,
+                container_id[:12],
+                workspace.host_alias,
+            )
+            return workspace
+        except BaseException:
+            # Roll back every acquired resource, independently: a failed
+            # cleanup must not prevent the rest from being released. The
+            # container owns the sidecar namespace, so remove it first.
+            try:
+                if container_id:
+                    _remove_container(container_id, docker_bin=docker_bin)
+                elif name:
+                    # A timed-out or failed `docker run` may still have created
+                    # the named container before returning.
+                    _remove_container(name, docker_bin=docker_bin)
+            except Exception:  # pragma: no cover - best effort
+                logger.warning("Failed to roll back task container", exc_info=True)
+            try:
+                if egress is not None:
+                    egress.cleanup()
+            except Exception:  # pragma: no cover - best effort
+                logger.warning("Failed to roll back egress sidecar", exc_info=True)
+            raise
 
     def resolve_host_alias(self) -> str:
         """Name/address the container uses to reach services on the host."""

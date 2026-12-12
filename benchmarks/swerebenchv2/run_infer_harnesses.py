@@ -48,6 +48,7 @@ from benchmarks.utils.harnesses.distribution import build_distribution_bind_volu
 from benchmarks.utils.harnesses.llm_config import build_harness_config
 from benchmarks.utils.harnesses.runner import (
     RolloutManager,
+    annotate_harness_metadata_scope,
     env_from_setup_commands,
     network_policy_provenance,
     policy_with_rollout_manager_endpoint,
@@ -81,6 +82,7 @@ class SWERebenchV2HarnessEvaluation(SWERebenchV2Evaluation):
 
     def run(self, *, on_result: OnResult | None = None) -> List[EvalOutput]:
         outputs = super().run(on_result=on_result)
+        annotate_harness_metadata_scope(self.metadata, self.metadata.eval_output_dir)
         publish_canonical_histories(self.metadata.eval_output_dir, self.output_path)
         return outputs
 
@@ -159,15 +161,15 @@ class SWERebenchV2HarnessEvaluation(SWERebenchV2Evaluation):
         repo_path = f"/{repo_name}"
         base_commit = str(instance.data["base_commit"])
         instance.data["repo_path"] = repo_path
-        instruction = get_instruction(
-            instance=instance.data,
-            metadata=self.metadata,
-            workspace_path=workspace.working_dir,
-        )
         prepared = self._prepared_managers.pop(instance.id, None)
         policy_provenance = self._prepared_policies.pop(instance.id, None)
         manager, manager_host = prepared if prepared is not None else (None, None)
         try:
+            instruction = get_instruction(
+                instance=instance.data,
+                metadata=self.metadata,
+                workspace_path=workspace.working_dir,
+            )
             result = run_harness_instance(
                 HarnessRunRequest(
                     instance=instance,

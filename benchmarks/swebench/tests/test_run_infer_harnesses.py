@@ -19,6 +19,26 @@ from openhands.sdk.critic import PassCritic
 from openhands.sdk.llm import LLM
 
 
+@pytest.fixture(autouse=True)
+def _fake_prepare_manager(monkeypatch: pytest.MonkeyPatch):
+    """Keep entry tests Daemon-free: prepare_workspace may start a manager."""
+
+    class FakeManager:
+        port = 43123
+        stopped = 0
+
+        def stop(self):
+            self.stopped += 1
+
+    manager = FakeManager()
+    monkeypatch.setattr(
+        harness_runner,
+        "prepare_rollout_manager",
+        lambda **kwargs: (manager, "172.17.0.1"),
+    )
+    return manager
+
+
 def make_llm() -> LLM:
     return LLM(
         model="litellm_proxy/anthropic/claude-sonnet-4",
@@ -222,3 +242,31 @@ def test_prepare_workspace_prefers_instance_image_name(
     )
     evaluation.prepare_workspace(instance)
     assert started[0]["image"] == "docker.io/custom/sweb.eval.x86_64.repo-1:local"
+
+
+def test_evaluate_releases_manager_when_instruction_rendering_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    evaluation = make_evaluation(tmp_path)
+    instance = make_instance()
+    manager = SimpleNamespace(stopped=0)
+
+    def stop():
+        manager.stopped += 1
+
+    manager.stop = stop
+    evaluation._prepared_managers[instance.id] = (manager, "172.17.0.1")
+    evaluation._prepared_policies[instance.id] = {"mode": "public"}
+    monkeypatch.setattr(harness_runner, "DockerContainerWorkspace", FakeWorkspace)
+    monkeypatch.setattr(
+        harness_runner,
+        "get_instruction",
+        lambda **kwargs: (_ for _ in ()).throw(RuntimeError("prompt exploded")),
+    )
+
+    with pytest.raises(RuntimeError, match="prompt exploded"):
+        evaluation.evaluate_instance(instance, FakeWorkspace())
+
+    assert manager.stopped == 1
+    assert instance.id not in evaluation._prepared_managers
+    assert instance.id not in evaluation._prepared_policies

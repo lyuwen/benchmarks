@@ -828,3 +828,33 @@ def test_no_network_policy_can_skip_provider_endpoint_for_harness(
     assert effective_mode == "no-network"
     assert policy.infrastructure_endpoints == (manager_endpoint,)
     assert extra_hosts == {}
+
+
+def test_public_mode_ignores_runtime_infrastructure_endpoint(tmp_path: Path) -> None:
+    from ipaddress import ip_network
+
+    from benchmarks.harbor.run_infer import resolve_task_network_policy
+    from openhands.workspace.docker.network_policy import AllowedEndpoint
+
+    dataset = tmp_path / "dataset"
+    write_task(dataset, "public")
+    task = load_tasks(dataset).tasks[0]
+    endpoint = AllowedEndpoint(
+        destination=ip_network("172.17.0.1/32"),
+        protocol="tcp",
+        ports=(43123,),
+    )
+    policy, mode, digest, extra_hosts, effective_mode = resolve_task_network_policy(
+        task,
+        None,
+        (endpoint,),
+        include_provider_egress=False,
+    )
+    # Public mode stays unrestricted and valid even though the harness has a
+    # runtime manager endpoint; it must not be recorded as a firewall rule.
+    assert mode == "public"
+    assert effective_mode == "public"
+    assert policy.mode == "public"
+    assert policy.infrastructure_endpoints == ()
+    assert digest is None
+    assert extra_hosts == {}

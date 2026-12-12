@@ -319,7 +319,12 @@ class _FakeEgress:
     def __init__(self) -> None:
         self.sidecar_id = "sidecar123"
         self.network_id = "network123"
+        self.workspace_container_id: str | None = None
+        self.manifests = 0
         self.cleaned = 0
+
+    def write_manifest(self):
+        self.manifests += 1
 
     def cleanup(self):
         self.cleaned += 1
@@ -363,6 +368,8 @@ def test_start_restricted_policy_attaches_to_sidecar(monkeypatch) -> None:
     assert run_argv[run_argv.index("--network") + 1] == "container:sidecar123"
     assert "--cap-drop" in run_argv
     assert ws.gateway_ip == "172.18.0.1"
+    assert egress.workspace_container_id == "container123"
+    assert egress.manifests >= 1
 
     ws.cleanup()
     assert egress.cleaned == 1
@@ -405,3 +412,108 @@ def test_rollout_bind_host_without_workspace(monkeypatch) -> None:
     monkeypatch.setattr(runner_module, "docker_network_gateway", lambda: None)
     with pytest.raises(Exception, match="rollout-bind-host"):
         runner_module.rollout_bind_host_without_workspace(HarnessConfig())
+
+
+def test_start_rolls_back_sidecar_when_docker_run_raises(monkeypatch) -> None:
+    from openhands.workspace.docker.network_policy import WorkspaceNetworkPolicy
+
+    egress = _FakeEgress()
+    removed: list[str] = []
+
+    def failing_run(argv, **kwargs):
+        raise WorkspaceError("docker run timed out")
+
+    monkeypatch.setattr(workspace_module, "_run", failing_run)
+    monkeypatch.setattr(
+        workspace_module, "docker_image_exists", lambda image, **kw: True
+    )
+    monkeypatch.setattr(
+        workspace_module, "start_egress_sidecar", lambda policy, **kw: egress
+    )
+    monkeypatch.setattr(
+        workspace_module, "_remove_container", lambda cid, **kw: removed.append(cid)
+    )
+
+    with pytest.raises(WorkspaceError, match="timed out"):
+        DockerContainerWorkspace.start(
+            image="example/image:tag",
+            network_policy=WorkspaceNetworkPolicy(mode="no-network"),
+        )
+    assert egress.cleaned == 1
+    # The named container is removed even though docker never returned an id.
+    assert removed and removed[0].startswith("harness-")
+
+
+def test_start_records_manifest_before_health_failure(monkeypatch) -> None:
+    from openhands.workspace.docker.network_policy import WorkspaceNetworkPolicy
+
+    egress = _FakeEgress()
+    removed: list[str] = []
+    events: list[str] = []
+
+    def fake_run(argv, **kwargs):
+        result = RecordedRun()
+        if argv[:2] == ["docker", "run"]:
+            result.stdout = "container123\n"
+        return result
+
+    monkeypatch.setattr(workspace_module, "_run", fake_run)
+    monkeypatch.setattr(
+        workspace_module, "docker_image_exists", lambda image, **kw: True
+    )
+    monkeypatch.setattr(
+        workspace_module, "start_egress_sidecar", lambda policy, **kw: egress
+    )
+    monkeypatch.setattr(workspace_module, "_is_running", lambda cid, **kw: False)
+    monkeypatch.setattr(workspace_module, "_container_logs", lambda cid, **kw: "boom")
+    monkeypatch.setattr(
+        workspace_module,
+        "_remove_container",
+        lambda cid, **kw: (removed.append(cid), events.append("remove"))[0],
+    )
+    original_cleanup = egress.cleanup
+
+    def cleanup():
+        events.append("egress")
+        return original_cleanup()
+
+    egress.cleanup = cleanup
+
+    with pytest.raises(WorkspaceError, match="exited during startup"):
+        DockerContainerWorkspace.start(
+            image="example/image:tag",
+            network_policy=WorkspaceNetworkPolicy(mode="no-network"),
+            start_timeout=0.1,
+        )
+    assert egress.workspace_container_id == "container123"
+    assert egress.manifests >= 1
+    assert events == ["remove", "egress"]
+
+
+def test_start_rolls_back_on_interrupt(monkeypatch) -> None:
+    from openhands.workspace.docker.network_policy import WorkspaceNetworkPolicy
+
+    egress = _FakeEgress()
+    removed: list[str] = []
+
+    def interrupting_run(argv, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(workspace_module, "_run", interrupting_run)
+    monkeypatch.setattr(
+        workspace_module, "docker_image_exists", lambda image, **kw: True
+    )
+    monkeypatch.setattr(
+        workspace_module, "start_egress_sidecar", lambda policy, **kw: egress
+    )
+    monkeypatch.setattr(
+        workspace_module, "_remove_container", lambda cid, **kw: removed.append(cid)
+    )
+
+    with pytest.raises(KeyboardInterrupt):
+        DockerContainerWorkspace.start(
+            image="example/image:tag",
+            network_policy=WorkspaceNetworkPolicy(mode="no-network"),
+        )
+    assert egress.cleaned == 1
+    assert removed

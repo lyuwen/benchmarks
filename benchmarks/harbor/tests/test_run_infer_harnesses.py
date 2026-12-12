@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from types import SimpleNamespace
-from typing import cast
+from typing import Any, cast
 
 import pytest
 
@@ -276,3 +277,196 @@ def test_harness_skips_provider_endpoint_egress(tmp_path: Path) -> None:
     write_task(dataset, "task-a", task_toml=_base_commit_task_toml())
     evaluator = _harness_evaluation(tmp_path, dataset)
     assert evaluator._include_provider_egress() is False
+
+
+def test_agent_phase_stops_manager_when_adapter_attachment_fails(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import benchmarks.harbor.run_infer_harnesses as module
+
+    evaluator, task, instance, workspace = _phase_inputs(
+        tmp_path, _base_commit_task_toml()
+    )
+    manager = SimpleNamespace(stopped=0)
+
+    def stop():
+        manager.stopped += 1
+
+    manager.stop = stop
+    evaluator._prepared_managers[instance.id] = (
+        cast(Any, manager),
+        "172.17.0.1",
+    )
+
+    def fail_attach(**kwargs):
+        raise RuntimeError("adapter attach failed")
+
+    monkeypatch.setattr(module.DockerContainerWorkspace, "attach", fail_attach)
+    with pytest.raises(RuntimeError, match="adapter attach failed"):
+        evaluator._run_agent_phase(task, cast(Any, workspace), instance, "/tmp/trial")
+
+    assert manager.stopped == 1
+    assert instance.id not in evaluator._prepared_managers
+
+
+def test_public_prepare_workspace_ignores_manager_endpoint(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from ipaddress import ip_network
+
+    import benchmarks.harbor.run_infer as base_module
+    import benchmarks.harbor.run_infer_harnesses as module
+    from openhands.workspace.docker.network_policy import AllowedEndpoint
+
+    dataset = tmp_path / "dataset"
+    write_task(dataset, "task-a", task_toml=_base_commit_task_toml())
+    evaluator = _harness_evaluation(tmp_path, dataset)
+    evaluator.prepare_instances()
+    task = evaluator._task_set.tasks[0]  # type: ignore[union-attr]
+    instance = EvalInstance(id=task.id, data=task.to_instance_data())
+
+    class FakeManager:
+        port = 43123
+        stopped = 0
+
+        def stop(self):
+            self.stopped += 1
+
+    manager = FakeManager()
+    endpoint = AllowedEndpoint(
+        destination=ip_network("172.17.0.1/32"), protocol="tcp", ports=(43123,)
+    )
+    captured: dict[str, Any] = {}
+
+    class FakeWorkspace:
+        image_digest = "digest"
+        working_dir = "/app"
+
+        def execute_command(self, command, **kwargs):
+            return SimpleNamespace(exit_code=0, stderr="", stdout="")
+
+        def cleanup(self):
+            pass
+
+    def fake_workspace(**kwargs):
+        captured.update(kwargs)
+        return FakeWorkspace()
+
+    monkeypatch.setattr(
+        module, "prepare_rollout_manager", lambda **kwargs: (manager, "172.17.0.1")
+    )
+    monkeypatch.setattr(module, "rollout_manager_endpoint", lambda host, port: endpoint)
+    monkeypatch.setattr(
+        base_module,
+        "resolve_task_image",
+        lambda task, prefix, trial_dir: SimpleNamespace(
+            reference="img", digest=None, built=False
+        ),
+    )
+    monkeypatch.setattr(base_module, "image_workdir", lambda reference: "/app")
+    monkeypatch.setattr(base_module, "HarborDockerWorkspace", fake_workspace)
+
+    evaluator.prepare_workspace(instance)
+
+    assert captured["network_policy"].mode == "public"
+    assert captured["network_policy"].infrastructure_endpoints == ()
+    assert instance.id in evaluator._prepared_managers
+    evaluator._cleanup_network_infrastructure(instance)
+    assert manager.stopped == 1
+
+
+def test_harness_run_metadata_marks_baseline_policy_scope(
+    tmp_path: Path,
+) -> None:
+    dataset = tmp_path / "dataset"
+    write_task(
+        dataset, "offline", task_toml=_base_commit_task_toml(agent_network="no-network")
+    )
+    evaluator = _harness_evaluation(tmp_path, dataset)
+    evaluator.prepare_instances()
+    evaluator._write_run_metadata()
+    metadata = json.loads(
+        (tmp_path / "run" / "metadata.json").read_text(encoding="utf-8")
+    )
+    harbor = metadata["details"]["harbor"]
+    assert harbor["network_policy_scope"] == "requested-baseline"
+    assert harbor["network_policy_digest_scope"] == "requested-baseline"
+    assert harbor["provider_egress_in_container"] is False
+
+
+def test_prepare_workspace_records_effective_infrastructure_policy(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from ipaddress import ip_network
+
+    import benchmarks.harbor.run_infer as base_module
+    import benchmarks.harbor.run_infer_harnesses as module
+    from openhands.workspace.docker.network_policy import AllowedEndpoint
+
+    dataset = tmp_path / "dataset"
+    write_task(
+        dataset, "offline", task_toml=_base_commit_task_toml(agent_network="no-network")
+    )
+    evaluator = _harness_evaluation(tmp_path, dataset)
+    evaluator.prepare_instances()
+    task = evaluator._task_set.tasks[0]  # type: ignore[union-attr]
+    instance = EvalInstance(id=task.id, data=task.to_instance_data())
+
+    class FakeManager:
+        port = 43123
+
+        def stop(self):
+            pass
+
+    endpoint = AllowedEndpoint(
+        destination=ip_network("172.17.0.1/32"), protocol="tcp", ports=(43123,)
+    )
+    captured: dict[str, Any] = {}
+
+    class FakeWorkspace:
+        image_digest = "digest"
+        working_dir = "/app"
+
+        def execute_command(self, command, **kwargs):
+            return SimpleNamespace(exit_code=0, stderr="", stdout="")
+
+        def cleanup(self):
+            pass
+
+    def fake_workspace(**kwargs):
+        captured.update(kwargs)
+        return FakeWorkspace()
+
+    monkeypatch.setattr(
+        module,
+        "prepare_rollout_manager",
+        lambda **kwargs: (FakeManager(), "172.17.0.1"),
+    )
+    monkeypatch.setattr(module, "rollout_manager_endpoint", lambda host, port: endpoint)
+    monkeypatch.setattr(
+        base_module,
+        "resolve_task_image",
+        lambda task, prefix, trial_dir: SimpleNamespace(
+            reference="img", digest=None, built=False
+        ),
+    )
+    monkeypatch.setattr(base_module, "image_workdir", lambda reference: "/app")
+    monkeypatch.setattr(base_module, "HarborDockerWorkspace", fake_workspace)
+
+    evaluator.prepare_workspace(instance)
+
+    settings = evaluator._trial_settings[instance.id]
+    assert settings["network_policy_mode"] == "no-network"
+    assert settings["network_policy_scope"] == "applied"
+    assert settings["network_infrastructure_endpoints"] == [
+        endpoint.model_dump(mode="json")
+    ]
+    assert settings["network_extra_hosts_mapping"] == {}
+    from openhands.workspace.docker.nftables_renderer import (
+        policy_digest,
+        render_rules,
+    )
+
+    assert settings["network_policy_digest"] == policy_digest(
+        render_rules(captured["network_policy"])
+    )

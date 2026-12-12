@@ -604,6 +604,10 @@ def resolve_task_network_policy(
             mode="no-network",
             infrastructure_endpoints=(*endpoints, *infrastructure_endpoints),
         )
+    elif mode == "public":
+        # Public mode applies no policy at all; a runtime manager endpoint must
+        # not make it invalid, but it also must not be recorded as a rule.
+        policy = WorkspaceNetworkPolicy(mode="public")
     else:
         policy = WorkspaceNetworkPolicy(
             mode=mode,
@@ -852,7 +856,11 @@ class HarborEvaluation(Evaluation):
         )
         manifest_file = write_task_manifest(output_dir, self._task_set)
         resolved_policies = [
-            resolve_task_network_policy(task, self.metadata.llm.base_url)
+            resolve_task_network_policy(
+                task,
+                self.metadata.llm.base_url,
+                include_provider_egress=self._include_provider_egress(),
+            )
             for task in self._task_set.tasks
         ]
         network_modes = sorted({resolved[1] for resolved in resolved_policies})
@@ -879,6 +887,12 @@ class HarborEvaluation(Evaluation):
             "run_settings": run_settings,
             "network_modes": network_modes,
             "network_policy_modes": effective_policy_modes,
+            "network_policy_scope": "requested-baseline",
+            "network_policy_digest_scope": "requested-baseline",
+            "provider_egress_in_container": self._include_provider_egress(),
+            "runtime_policy_provenance": (
+                "per-trial effective_settings.network_policy"
+            ),
         }
         self.metadata.details = details
         metadata_file = output_dir / "metadata.json"
@@ -1006,7 +1020,14 @@ class HarborEvaluation(Evaluation):
             ),
             "network_policy_mode": effective_policy_mode,
             "network_policy_digest": network_policy_digest,
+            "network_policy_scope": "applied",
+            "network_policy_requested_mode": agent_network_mode,
+            "network_infrastructure_endpoints": [
+                endpoint.model_dump(mode="json")
+                for endpoint in network_policy.infrastructure_endpoints
+            ],
             "network_extra_hosts": sorted(network_extra_hosts),
+            "network_extra_hosts_mapping": dict(network_extra_hosts),
             "agent_timeout_sec": self._agent_timeout(task),
             "verifier_timeout_sec": self._verifier_timeout(task),
             "verifier_mode": resolve_verifier_mode(task.config),

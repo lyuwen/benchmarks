@@ -582,6 +582,17 @@ def rollout_manager_endpoint(host: str, port: int) -> AllowedEndpoint:
     )
 
 
+def annotate_harness_metadata_scope(metadata: Any, output_dir: str) -> None:
+    """Mark run metadata as baseline; per-instance provenance is authoritative."""
+    details = dict(getattr(metadata, "details", None) or {})
+    details["network_policy_scope"] = "per-instance"
+    details["network_policy_digest_scope"] = "requested-baseline"
+    details["runtime_policy_provenance"] = "output*.jsonl test_result.network_policy"
+    metadata.details = details
+    path = Path(output_dir) / "metadata.json"
+    path.write_text(metadata.model_dump_json(indent=2), encoding="utf-8")
+
+
 def network_policy_provenance(
     policy: WorkspaceNetworkPolicy,
     *,

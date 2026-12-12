@@ -182,26 +182,26 @@ class HarborHarnessEvaluation(HarborEvaluation):
                 "harness rollout"
             )
 
-        adapter = DockerContainerWorkspace.attach(
-            image=image,
-            container_id=container_id,
-            working_dir=workdir,
-        )
-        timeout = self.metadata.conversation_timeout or self._agent_timeout(task)
-        request = HarnessRunRequest(
-            instance=instance,
-            attempt=self.current_attempt,
-            repo_path=workdir,
-            base_commit=base_commit,
-            instruction=task.instruction,
-            output_dir=self.metadata.eval_output_dir,
-            max_iterations=self.metadata.max_iterations,
-            conversation_timeout=timeout,
-            extra_env=env_from_setup_commands(self.metadata.env_setup_commands),
-        )
         prepared = self._prepared_managers.pop(instance.id, None)
         manager, manager_host = prepared if prepared is not None else (None, None)
         try:
+            adapter = DockerContainerWorkspace.attach(
+                image=image,
+                container_id=container_id,
+                working_dir=workdir,
+            )
+            timeout = self.metadata.conversation_timeout or self._agent_timeout(task)
+            request = HarnessRunRequest(
+                instance=instance,
+                attempt=self.current_attempt,
+                repo_path=workdir,
+                base_commit=base_commit,
+                instruction=task.instruction,
+                output_dir=self.metadata.eval_output_dir,
+                max_iterations=self.metadata.max_iterations,
+                conversation_timeout=timeout,
+                extra_env=env_from_setup_commands(self.metadata.env_setup_commands),
+            )
             result = run_harness_instance(
                 request,
                 workspace=adapter,
