@@ -1,0 +1,74 @@
+# syntax=docker/dockerfile:1.7
+#
+# Musl agent-plugin image for Alpine/musl task images.
+#
+# The standard Dockerfile.agent-plugin bundles only glibc Python runtimes
+# (bookworm/bullseye/buster), so injected agent servers cannot start inside a
+# musl (Alpine) task image. This image builds the /agent-server volume against
+# musl instead, using uv's managed musl CPython and musllinux wheels.
+#
+# Build from vendor/software-agent-sdk (the Docker build context):
+#   docker build -f /path/to/benchmarks/harbor/docker/Dockerfile.agent-plugin-musl \
+#     -t 021harbor.zero2x.org/zj021/openhands-agent-plugin:musl .
+#
+# Runtime: pass it as --agent-plugin-image-musl to harbor-infer; the launcher
+# detects musl task images and uses this volume with the same
+# /agent-server/.venv/bin/python entrypoint as the glibc plugin.
+
+FROM python:3.12-alpine AS builder
+ARG USERNAME=openhands
+ARG UID=10001
+ARG GID=10001
+ARG USE_CN_MIRRORS=false
+
+RUN if [ "$USE_CN_MIRRORS" = "true" ]; then \
+      sed -i 's#https://dl-cdn.alpinelinux.org#https://mirrors.aliyun.com#g' /etc/apk/repositories; \
+    fi \
+ && apk add --no-cache \
+      bash ca-certificates curl wget jq ripgrep tmux git \
+      build-base musl-dev libffi-dev openssl-dev libstdc++ libgcc \
+      linux-headers pkgconf
+
+COPY --from=ghcr.io/astral-sh/uv /uv /uvx /usr/local/bin/
+
+# Managed musl CPython + venv. --managed-python keeps the interpreter entirely
+# inside /agent-server so the volume is portable to any musl image.
+ENV UV_PROJECT_ENVIRONMENT=/agent-server/.venv \
+    UV_PYTHON_INSTALL_DIR=/agent-server/uv-managed-python \
+    UV_LINK_MODE=copy \
+    UV_PYTHON_DOWNLOADS=automatic
+
+WORKDIR /src
+COPY pyproject.toml uv.lock README.md LICENSE ./
+COPY openhands-sdk ./openhands-sdk
+COPY openhands-tools ./openhands-tools
+COPY openhands-workspace ./openhands-workspace
+COPY openhands-agent-server ./openhands-agent-server
+
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv python install 3.12 \
+ && uv venv --python 3.12 --managed-python /agent-server/.venv \
+ && uv sync --frozen --no-editable --no-dev --managed-python --active
+
+####################################################################################
+# Tool binaries for the volume (the host task image may lack git/bash/rg).
+####################################################################################
+FROM alpine:3.20 AS tools
+RUN apk add --no-cache bash git curl wget jq ripgrep tmux ca-certificates \
+      libstdc++ libgcc libcurl readline ncurses-libs pcre2
+RUN mkdir -p /tools/bin /tools/lib && \
+    for b in bash git curl wget jq rg tmux; do \
+        p=$(command -v "$b") && cp -a "$p" /tools/bin/; \
+    done; \
+    for b in /tools/bin/*; do \
+        ldd "$b" 2>/dev/null | awk '{for (i=1;i<=NF;i++) if ($i ~ /^\//) print $i}' ; \
+    done | sort -u | while read -r lib; do \
+        case "$lib" in *ld-musl*|*libc.musl*) continue;; esac; \
+        cp -aL "$lib" /tools/lib/ 2>/dev/null || true; \
+    done
+
+FROM scratch AS agent-plugin-musl
+COPY --from=builder /agent-server /agent-server
+COPY --from=tools /tools/bin /agent-server/bin
+COPY --from=tools /tools/lib /agent-server/lib
+VOLUME /agent-server

@@ -13,7 +13,7 @@ from __future__ import annotations
 import re
 import time
 from functools import partial
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 from openhands.sdk import Message, TextContent, get_logger
 from openhands.sdk.conversation.state import ConversationExecutionStatus
@@ -449,12 +449,19 @@ def sync_remote_conversation_state(
     return True
 
 
+def _agent_iteration_count(events: list[Any]) -> int:
+    """Approximate the agent loop's iteration count from action events."""
+    return sum(1 for event in events if type(event).__name__ == "ActionEvent")
+
+
 def run_conversation_with_fake_user_response(
     conversation: "BaseConversation",
     fake_user_response_fn: FakeUserResponseFn = fake_user_response,
     max_fake_responses: int = 10,
     timeout: int | None = None,
     deadline: float | None = None,
+    budget_warning_after: int | None = None,
+    budget_warning: str | None = None,
 ) -> None:
     """Run a conversation with automatic fake user responses.
 
@@ -479,11 +486,18 @@ def run_conversation_with_fake_user_response(
             timestamp. The whole fake-user loop (not just one ``run()`` call)
             stops when it is reached, so a benchmark-level agent timeout is a
             total budget rather than a per-continuation budget.
+        budget_warning_after: Optional approximate action-iteration count after
+            which a one-off budget warning is appended to the next fake user
+            response. The normal fake-user nudge only fires when the agent sends
+            a text message, so this is the available point to remind it to wrap
+            up and commit before the hard iteration cap.
+        budget_warning: Warning text used with ``budget_warning_after``.
     """
 
     _ensure_user_message_synced(conversation)
 
     fake_response_count = 0
+    budget_warning_sent = False
 
     while True:
         # Compute the per-call timeout, bounded by the overall deadline.
@@ -573,6 +587,23 @@ def run_conversation_with_fake_user_response(
             logger.info("Fake user response function returned /exit, stopping")
             break
 
+        # Near the hard iteration cap, fold a one-off budget warning into the
+        # next user message. This is the only reliable delivery point: the
+        # agent has just yielded control by sending a text message.
+        events = list(conversation.state.events)
+        if (
+            not budget_warning_sent
+            and budget_warning
+            and budget_warning_after is not None
+            and _agent_iteration_count(events) >= budget_warning_after
+        ):
+            fake_response = f"{budget_warning}\n\n{fake_response}"
+            budget_warning_sent = True
+            logger.info(
+                "Injecting budget warning after ~%d agent iterations",
+                _agent_iteration_count(events),
+            )
+
         logger.info(
             "Sending fake user response #%d: %s...",
             fake_response_count + 1,
@@ -592,6 +623,8 @@ def run_conversation_with_smart_fake_user_response(
     timeout: int | None = None,
     encapsulate_solution: bool = False,
     deadline: float | None = None,
+    budget_warning_after: int | None = None,
+    budget_warning: str | None = None,
 ) -> None:
     """Run a conversation with LLM-classified fake user responses.
 
@@ -621,4 +654,6 @@ def run_conversation_with_smart_fake_user_response(
         max_fake_responses=max_fake_responses,
         timeout=timeout,
         deadline=deadline,
+        budget_warning_after=budget_warning_after,
+        budget_warning=budget_warning,
     )

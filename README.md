@@ -12,6 +12,7 @@ This repository contains benchmark evaluation infrastructure for [OpenHands](htt
 | [GAIA](benchmarks/gaia/) | General AI assistant tasks requiring multi-step reasoning | ✅ Active |
 | [Commit0](benchmarks/commit0/) | Python function implementation tasks with unit tests | ✅ Active |
 | [OpenAgentSafety](benchmarks/openagentsafety/) | AI agent safety evaluation in workplace scenarios with NPC interactions | ✅ Active |
+| [Harbor](benchmarks/harbor/) | Harbor-format task directories (`harbor-infer` / `harbor-eval`) | ✅ Phase 1 |
 
 See the individual benchmark directories for detailed usage instructions.
 
@@ -116,6 +117,63 @@ After setting up the environment and configuring your LLM, see the individual be
 - **[SWE-Bench](benchmarks/swebench/)**: Software engineering tasks from GitHub issues
 - **[GAIA](benchmarks/gaia/)**: General AI assistant tasks requiring multi-step reasoning  
 - **[OpenAgentSafety](benchmarks/openagentsafety/)**: AI agent safety evaluation in workplace scenarios with NPC interactions
+- **[Harbor](benchmarks/harbor/)**: Harbor-format tasks run with the customized agent harness (`uv run harbor-infer .llm_config/model.json --tasks-path <tasks>`)
+
+### Blackbox harness runs (Claude Code + trajectory capture)
+
+In addition to the OpenHands agent runs, SWE-bench and SWE-rebench-V2 have
+`run_infer_harnesses.py` entry points that run an external agent CLI (Claude
+Code or DeepSeek Harness, via `--harness`) **inside the task container** and
+capture its model traffic through the
+[rollout-manager](https://github.com/lyuwen/rollout-manager) proxy. Each
+instance produces a trajectory export (main conversation, compactions,
+sub-agents) next to the evaluation outputs, and the collected patch is judged
+exactly like a normal run.
+
+```bash
+uv run swebench-infer-harnesses .llm_config/model.json --harness claude-code --judge swebench
+uv run swebench-infer-harnesses .llm_config/model.json --harness deepseek-harness --judge swebench
+uv run swerebenchv2-infer-harnesses .llm_config/model.json --harness claude-code --judge swerebenchv2
+```
+
+Pre-download the pinned harness distribution ahead of a run with
+`uv run harness-prepare` (or seed it offline from an existing binary with
+`--binary`; set `HARNESS_DIST_CACHE_DIR` to share the cache across nodes over
+NFS). Compaction is configured explicitly for these runs
+(`--harness-context-window`, `--harness-compaction-threshold`), and
+Sampling parameters from the LLM config (temperature/top_p/reasoning_effort/…)
+are forced through the rollout manager, Claude Code's auto-mode classifier
+conversation can be captured with `--harness-permission-mode auto`, and
+`uv run harness-flatten-histories` flattens the history dumps into two
+HuggingFace-loadable JSONL files: agentic trajectories + compactions, and a
+separate classifier file (`classifier: yes|no`) for auto-mode classifier calls;
+records are normalized (`instance_id`/`messages`/`tools`/`metadata` JSON string).
+Large JSONL corpora can be flattened in place with `--workers N` (local
+byte-range sharding, no copy) and `--progress`. Task finalization writes the
+per-attempt histories under `attempts/` as gzipped one-line JSON documents
+(`zcat attempts/*.history.json.gz` is valid JSONL), re-attaches stripped stop
+sequences, and emits gzipped streamlined companions with fragmented trajectories
+merged and the model's original tool arguments restored, plus a plain-text
+`*.history.streamlined-lite.json` (per-trajectory `turns`/aligned arrays dropped)
+for streaming downstream processing. See
+**[docs/harnesses.md](docs/harnesses.md)** for architecture, configuration,
+outputs, flattening and troubleshooting.
+
+### mini-swe-agent harness
+
+SWE-bench, Scale-SWE, z021data and SWE-rebench-V2 also have mini-swe-agent
+variants that keep the same `Evaluation` orchestration and swap in the
+mini-swe-agent bash loop:
+
+```bash
+uv sync --extra miniswe
+uv run python -m benchmarks.swebench.run_infer_miniswe model.json \
+  --dataset princeton-nlp/SWE-bench_Verified --split test \
+  --workspace docker --n-limit 1 --judge swebench
+```
+
+See **[docs/miniswe.md](docs/miniswe.md)** for CLI mapping, history format,
+patch/submission semantics and the verification matrix.
 
 ## Triggering Cloud Evals from This Repo
 
@@ -255,6 +313,7 @@ If this command returns output, that benchmarks commit requires an SDK version w
 ## Links
 
 - **Condenser wiring, tool-result pruning, and history export**: [docs/condenser-wiring.md](docs/condenser-wiring.md)
+- **Blackbox harness inference with trajectory capture**: [docs/harnesses.md](docs/harnesses.md)
 - **Original OpenHands**: https://github.com/OpenHands/OpenHands/
 - **Agent SDK**: https://github.com/OpenHands/software-agent-sdk
 - **SWE-Bench**: https://www.swebench.com/
