@@ -470,17 +470,19 @@ def test_resolved_network_policy_per_mode(tmp_path: Path) -> None:
         effective_mode,
     ) = resolve_task_network_policy(offline_task, "https://203.0.113.10:8443/v1")
     assert mode == "no-network"
-    assert effective_mode == "static-allowlist"
-    assert [endpoint.ports for endpoint in policy.allowed_endpoints] == [(8443,)]
+    assert effective_mode == "no-network"
+    assert [endpoint.ports for endpoint in policy.infrastructure_endpoints] == [(8443,)]
+    assert policy.allowed_endpoints == ()
     assert digest is not None
 
     # A model endpoint already in the internal 10.0.0.0/8 baseline needs no
-    # extra rules.
+    # rule exception.
     policy, mode, digest, extra_hosts, effective_mode = resolve_task_network_policy(
         offline_task, "http://10.1.2.3:8000/v1"
     )
     assert effective_mode == "no-network"
     assert policy.allowed_endpoints == ()
+    assert policy.infrastructure_endpoints == ()
 
 
 def test_capabilities_reject_shared_verifier_network_mismatch(
@@ -747,3 +749,45 @@ def test_include_finalize_instructions_flag_registered() -> None:
         ["cfg.json", "--tasks-path", "/tmp/tasks", "--include-finalize-instructions"]
     )
     assert args.include_finalize_instructions is True
+
+
+def test_llm_egress_config_pins_internal_hostname(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from benchmarks.harbor import run_infer
+
+    def fake_getaddrinfo(*args, **kwargs):  # noqa: ANN002, ANN003
+        return [(2, 1, 6, "", ("10.1.2.3", 443))]
+
+    monkeypatch.setattr(run_infer.socket, "getaddrinfo", fake_getaddrinfo)
+    endpoints, extra_hosts = run_infer._llm_egress_config(
+        "https://internal.example.test/v1"
+    )
+    # Routing is covered by the 10/8 baseline, but the sidecar drops DNS so the
+    # hostname still needs an /etc/hosts mapping.
+    assert endpoints == ()
+    assert extra_hosts == {"internal.example.test": "10.1.2.3"}
+
+
+def test_external_provider_keeps_no_network_mode_with_infrastructure_exception(
+    tmp_path: Path,
+) -> None:
+    from benchmarks.harbor.run_infer import resolve_task_network_policy
+
+    root = tmp_path / "offline"
+    write_task(
+        root,
+        "offline",
+        task_toml=(
+            'schema_version = "1.3"\n\n'
+            '[agent]\nnetwork_mode = "no-network"\n\n'
+            '[environment]\ndocker_image = "img"\n'
+        ),
+    )
+    task = load_tasks(root).tasks[0]
+    policy, mode, _digest, _extra_hosts, effective_mode = resolve_task_network_policy(
+        task, "https://203.0.113.10:8443/v1"
+    )
+    assert mode == "no-network"
+    assert effective_mode == "no-network"
+    assert [endpoint.ports for endpoint in policy.infrastructure_endpoints] == [(8443,)]

@@ -514,8 +514,10 @@ def _llm_egress_config(
     (sidecar modes drop Docker's embedded DNS). No general internet egress is
     allowed.
 
-    Returns ``(allowed_endpoints, extra_hosts)``; an endpoint already inside
-    the 10.0.0.0/8 baseline yields no exception.
+    Returns ``(infrastructure_endpoints, extra_hosts)``. An endpoint already
+    inside the 10.0.0.0/8 baseline needs no rule exception, but its hostname is
+    still pinned: the sidecar drops Docker's embedded resolver, and "covered by
+    the baseline" is a routing fact, not a name-resolution one.
     """
     if not base_url:
         return (), {}
@@ -547,14 +549,16 @@ def _llm_egress_config(
         return (), {}
     internal = IPv4Network("10.0.0.0/8")
     try:
-        if all(
+        internal_only = all(
             IPv4Network(f"{address}/32").subnet_of(internal) for address in addresses
-        ):
-            # The reference internal LLM proxy is already covered by the
-            # no-network baseline.
-            return (), {}
+        )
     except ValueError:  # pragma: no cover - malformed address
         return (), {}
+    extra_hosts = {} if host in addresses else {host: addresses[0]}
+    if internal_only:
+        # Routing is covered by the no-network baseline, but keep the host
+        # mapping: the egress sidecar blocks Docker's embedded DNS.
+        return (), extra_hosts
     endpoints = tuple(
         AllowedEndpoint(
             destination=IPv4Network(f"{address}/32"),
@@ -564,7 +568,6 @@ def _llm_egress_config(
         )
         for address in addresses
     )
-    extra_hosts = {} if host in addresses else {host: addresses[0]}
     return endpoints, extra_hosts
 
 
@@ -577,9 +580,11 @@ def resolve_task_network_policy(
     ``[agent].network_mode`` (falling back to the environment baseline) is
     translated into the SDK policy. ``OH_NETWORK_MODE`` on the host must agree
     when set, so a run cannot silently mix an environment-wide mode with the
-    per-task requirement. A ``no-network`` task whose model endpoint is public
-    is promoted to ``static-allowlist`` covering just that endpoint (see
-    :func:`_llm_egress_config`).
+    per-task requirement. A ``no-network`` task whose model endpoint is outside
+    the internal baseline keeps mode ``no-network`` and records the exact
+    provider IP/port as an infrastructure exception (see
+    :func:`_llm_egress_config`), rather than widening the whole policy to
+    ``static-allowlist``.
 
     Returns ``(policy, task_mode, digest, extra_hosts, effective_policy_mode)``.
     """
@@ -589,13 +594,10 @@ def resolve_task_network_policy(
     effective_mode: str = str(mode)
     if mode == "no-network":
         endpoints, extra_hosts = _llm_egress_config(llm_base_url)
-        if endpoints:
-            policy = WorkspaceNetworkPolicy(
-                mode="static-allowlist", allowed_endpoints=endpoints
-            )
-            effective_mode = "static-allowlist"
-        else:
-            policy = WorkspaceNetworkPolicy(mode="no-network")
+        policy = WorkspaceNetworkPolicy(
+            mode="no-network",
+            infrastructure_endpoints=endpoints,
+        )
     else:
         policy = WorkspaceNetworkPolicy(mode=mode)
     policy = resolve_network_policy("docker", explicit=policy)
