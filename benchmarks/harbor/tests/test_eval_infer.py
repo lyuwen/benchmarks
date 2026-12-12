@@ -211,6 +211,7 @@ def _write_regrade(
     status: str = "scored",
     reward: float | int | None = 1.0,
     include_instance_id: bool = True,
+    attempt: int | None = None,
 ) -> None:
     directory = run_dir / "regrades" / f"{instance_id}-{stamp}"
     directory.mkdir(parents=True)
@@ -226,6 +227,8 @@ def _write_regrade(
     }
     if include_instance_id:
         outcome["instance_id"] = instance_id
+    if attempt is not None:
+        outcome["attempt"] = attempt
     (directory / "regrade.json").write_text(json.dumps(outcome), encoding="utf-8")
 
 
@@ -305,3 +308,65 @@ def test_regrade_for_unknown_instance_is_ignored(run_dir: Path) -> None:
     assert payload["regrades_available"] == ["task-z"]
     assert payload["regrades_applied"] == []
     assert payload["scores"]["scored_count"] == 0
+
+
+def test_regrade_applies_to_explicit_attempt(run_dir: Path) -> None:
+    write_jsonl(
+        run_dir / "output.critic_attempt_1.jsonl",
+        [scored_record("task-a", attempt=1, reward=1.0)],
+    )
+    write_jsonl(
+        run_dir / "output.critic_attempt_2.jsonl",
+        [scored_record("task-a", attempt=2, reward=0.5)],
+    )
+    _write_regrade(
+        run_dir,
+        "task-a",
+        "20261201T071338Z",
+        reward=0.0,
+        attempt=2,
+    )
+
+    payload = summarize_run(run_dir, include_regrades=True)
+    instance = next(
+        item for item in payload["instances"] if item["instance_id"] == "task-a"
+    )
+    # The replay graded attempt 2; the report must use attempt 2, not the
+    # higher-scored attempt 1.
+    assert instance["primary_reward"] == 0.0
+    assert instance["verifier_status"] == "scored"
+    assert payload["regrades_applied"] == ["task-a"]
+
+
+def test_failed_regrade_is_not_hidden_by_older_scored_attempt(
+    run_dir: Path,
+) -> None:
+    write_jsonl(
+        run_dir / "output.critic_attempt_1.jsonl",
+        [scored_record("task-a", attempt=1, reward=1.0)],
+    )
+    write_jsonl(
+        run_dir / "output.critic_attempt_2.jsonl",
+        [scored_record("task-a", attempt=2, reward=0.5)],
+    )
+    _write_regrade(
+        run_dir,
+        "task-a",
+        "20261201T071338Z",
+        status="verifier_error",
+        reward=None,
+        attempt=2,
+    )
+
+    payload = summarize_run(run_dir, include_regrades=True)
+    instance = next(
+        item for item in payload["instances"] if item["instance_id"] == "task-a"
+    )
+    # A failed replay of attempt 2 must surface instead of falling back to the
+    # still-scored attempt 1 while claiming the regrade was applied.
+    assert instance["verifier_status"] == "verifier_error"
+    assert instance["primary_reward"] is None
+    assert payload["scores"]["scored_count"] == 0
+    assert payload["regrades_applied"] == ["task-a"]
+    assert payload["regrades_failed"] == ["task-a"]
+    assert any("older scored attempt" in note for note in payload["notes"])

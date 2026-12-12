@@ -49,6 +49,7 @@ class InstanceSummary:
     instance_id: str
     attempts: int = 0
     attempt_numbers: list[int] = field(default_factory=list)
+    representative_attempt: int | None = None
     agent_status: str = "missing"
     verifier_status: str = "missing"
     primary_reward: float | int | None = None
@@ -160,24 +161,43 @@ def apply_regrades(
     regrades: dict[str, dict[str, Any]],
     primary_key: str,
 ) -> list[str]:
-    """Overlay regrade outcomes onto the representative attempt for reporting."""
+    """Overlay each regrade onto the attempt it actually re-graded.
+
+    New regrade records carry ``attempt`` (written by regrade_harbor_trial.py);
+    old records without it fall back to the representative attempt. The
+    replacement is marked ``_regraded`` so summary selection cannot silently
+    fall back to an older scored attempt when the replay failed.
+    """
     applied: list[str] = []
     for instance_id, outcome in regrades.items():
         attempts = records.get(instance_id)
         if not attempts:
             continue
-        representative = select_representative(attempts, primary_key)
-        if representative is None:
+        target_attempt = outcome.get("attempt")
+        target = None
+        if isinstance(target_attempt, int):
+            target = next(
+                (
+                    record
+                    for record in attempts
+                    if int(record.get("_attempt") or 1) == target_attempt
+                ),
+                None,
+            )
+        if target is None:
+            target = select_representative(attempts, primary_key)
+        if target is None:
             continue
-        replacement = dict(representative)
-        test_result = representative.get("test_result")
+        replacement = dict(target)
+        test_result = target.get("test_result")
         test_result = dict(test_result) if isinstance(test_result, dict) else {}
         verifier = dict(outcome)
         verifier["regraded"] = True
         test_result["verifier"] = verifier
         replacement["test_result"] = test_result
+        replacement["_regraded"] = True
         for index, record in enumerate(attempts):
-            if record is representative:
+            if record is target:
                 attempts[index] = replacement
                 break
         applied.append(instance_id)
@@ -248,6 +268,7 @@ def select_representative(
     return max(
         records,
         key=lambda record: (
+            1 if record.get("_regraded") else 0,
             _record_rank(record, primary_key),
             int(record.get("_attempt") or 1),
         ),
@@ -265,6 +286,7 @@ def summarize_instance(
     representative = select_representative(records, primary_key)
     if representative is None:
         return summary
+    summary.representative_attempt = int(representative.get("_attempt") or 1)
     verifier = _verifier_payload(representative)
     agent = _agent_payload(representative)
     trial = _trial_payload(representative)
@@ -414,6 +436,11 @@ def summarize_run(
         "task_count": selected_total,
         "regrades_available": sorted(regrades),
         "regrades_applied": regraded_instances,
+        "regrades_failed": sorted(
+            instance_id
+            for instance_id in regraded_instances
+            if regrades[instance_id].get("status") != "scored"
+        ),
         "recorded_count": len(recorded),
         "missing_count": len(missing),
         "attempt_records": sum(summary.attempts for summary in summaries),
@@ -429,6 +456,7 @@ def summarize_run(
                 "instance_id": summary.instance_id,
                 "relative_path": summary.task_relative_path,
                 "attempts": summary.attempts,
+                "representative_attempt": summary.representative_attempt,
                 "agent_status": summary.agent_status,
                 "verifier_status": summary.verifier_status,
                 "primary_reward": summary.primary_reward,
@@ -480,6 +508,14 @@ def _build_notes(payload: dict[str, Any]) -> list[str]:
             f"Applied {len(applied)} replay regrade record(s) from "
             "'regrades/' (persisted attempt records are unchanged)."
         )
+        failed = payload.get("regrades_failed") or []
+        if failed:
+            notes.append(
+                f"{len(failed)} applied replay regrade(s) did not score "
+                f"({', '.join(failed)}); the regraded attempt is reported as "
+                "the representative instead of falling back to an older scored "
+                "attempt."
+            )
     if "errors_as_zero_mean" in scores:
         notes.append(
             "errors_as_zero_mean counts unscored/errored tasks as 0 over the "

@@ -35,6 +35,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from benchmarks.harbor.eval_infer import (
+    load_attempt_records,
+    select_representative,
+)
 from benchmarks.harbor.judge import run_separate_verifier
 from benchmarks.harbor.task import load_tasks
 
@@ -64,20 +68,43 @@ def find_run_dir(path: str | Path) -> Path:
     )
 
 
-def load_records(run_dir: Path) -> list[dict[str, Any]]:
-    attempt_files = sorted(run_dir.glob("output.critic_attempt_*.jsonl"))
-    if attempt_files:
-        path = attempt_files[0]
-    else:
-        path = run_dir / "output.jsonl"
-    if not path.is_file():
+def select_record(
+    run_dir: Path,
+    instance_id: str | None,
+    primary_key: str,
+) -> dict[str, Any]:
+    """Pick the attempt harbor-eval will report, so the replay grades the same trial.
+
+    ``harbor-eval`` considers every ``output.critic_attempt_*.jsonl`` and picks
+    the best-scored, latest attempt. Reading only the first attempt file here
+    could regrade attempt 1 while the summary reports attempt 2.
+    """
+    all_records = load_attempt_records(run_dir)
+    candidates = {
+        instance: records
+        for instance, records in all_records.items()
+        if records and isinstance(instance, str)
+    }
+    if not candidates:
         raise SystemExit(f"no attempt records in {run_dir}")
-    records = [
-        json.loads(line)
-        for line in path.read_text(encoding="utf-8").splitlines()
-        if line.strip()
-    ]
-    return [record for record in records if isinstance(record, dict)]
+    if instance_id is not None:
+        attempts = candidates.get(instance_id)
+        if not attempts:
+            raise SystemExit(
+                f"instance {instance_id!r} not found; have: "
+                + ", ".join(sorted(candidates))
+            )
+    elif len(candidates) == 1:
+        instance_id, attempts = next(iter(candidates.items()))
+    else:
+        raise SystemExit(
+            "run has multiple instances; pass --instance <id>. Available: "
+            + ", ".join(sorted(candidates))
+        )
+    representative = select_representative(list(attempts), primary_key)
+    if representative is None:
+        raise SystemExit(f"no usable attempt record for {instance_id!r}")
+    return representative
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -111,25 +138,8 @@ def main(argv: list[str] | None = None) -> int:
     if not tasks_path:
         raise SystemExit(f"{run_dir / 'metadata.json'} has no harbor.tasks_path")
 
-    records = load_records(run_dir)
-    candidates = [
-        record for record in records if isinstance(record.get("instance_id"), str)
-    ]
-    if args.instance is not None:
-        selected = [r for r in candidates if r["instance_id"] == args.instance]
-        if not selected:
-            raise SystemExit(
-                f"instance {args.instance!r} not found; have: "
-                + ", ".join(sorted(r["instance_id"] for r in candidates))
-            )
-    elif len(candidates) == 1:
-        selected = candidates
-    else:
-        raise SystemExit(
-            "run has multiple instances; pass --instance <id>. Available: "
-            + ", ".join(sorted(r["instance_id"] for r in candidates))
-        )
-    record = selected[0]
+    primary_key = str(settings.get("primary_reward_key") or "reward")
+    record = select_record(run_dir, args.instance, primary_key)
     instance_id = record["instance_id"]
     test_result = record.get("test_result") or {}
     trial = test_result.get("trial") or {}
@@ -176,6 +186,8 @@ def main(argv: list[str] | None = None) -> int:
         artifacts=None,
     )
     outcome["instance_id"] = instance_id
+    outcome["attempt"] = int(record.get("_attempt") or 1)
+    outcome["source_trial_dir"] = str(trial.get("trial_dir") or trial_dir)
     outcome["grading_id"] = replay_dir.name
     (replay_dir / "regrade.json").write_text(
         json.dumps(outcome, indent=2) + "\n", encoding="utf-8"
