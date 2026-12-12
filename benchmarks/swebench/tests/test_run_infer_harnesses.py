@@ -270,3 +270,47 @@ def test_evaluate_releases_manager_when_instruction_rendering_fails(
     assert manager.stopped == 1
     assert instance.id not in evaluation._prepared_managers
     assert instance.id not in evaluation._prepared_policies
+
+
+def test_evaluate_persists_effective_network_policy_provenance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    evaluation = make_evaluation(tmp_path)
+    instance = make_instance()
+    manager = SimpleNamespace(stopped=0)
+
+    def stop():
+        manager.stopped += 1
+
+    manager.stop = stop
+    provenance = {
+        "mode": "no-network",
+        "policy_digest": "abc123",
+        "infrastructure_endpoints": [],
+        "rollout_manager": {"host": "172.17.0.1", "port": 43123},
+    }
+    evaluation._prepared_managers[instance.id] = (manager, "172.17.0.1")
+    evaluation._prepared_policies[instance.id] = provenance
+    monkeypatch.setattr(harness_runner, "DockerContainerWorkspace", FakeWorkspace)
+    monkeypatch.setattr(
+        harness_runner,
+        "get_instruction",
+        lambda **kwargs: "do the task",
+    )
+    monkeypatch.setattr(
+        harness_runner,
+        "run_harness_instance",
+        lambda *args, **kwargs: HarnessRunResult(
+            git_patch="diff --git a b",
+            instruction="do the task",
+            history={},
+            history_path="attempts/x.json.gz",
+            evaluation=None,
+            metrics=None,
+        ),
+    )
+
+    output = evaluation.evaluate_instance(instance, FakeWorkspace())
+
+    assert output.test_result["network_policy"] == provenance
+    assert manager.stopped == 1

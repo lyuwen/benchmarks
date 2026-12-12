@@ -649,3 +649,33 @@ def test_network_policy_provenance_records_effective_endpoints() -> None:
     assert provenance["allowed_endpoint_count"] == 0
     assert provenance["infrastructure_endpoints"][0]["protocol"] == "tcp"
     assert provenance["rollout_manager"] == {"host": "172.17.0.1", "port": 43123}
+
+
+def test_network_policy_digest_changes_with_trial_manager_port() -> None:
+    from ipaddress import ip_network
+
+    from openhands.workspace.docker.network_policy import (
+        AllowedEndpoint,
+        WorkspaceNetworkPolicy,
+    )
+
+    def provenance(port: int) -> dict:
+        endpoint = AllowedEndpoint(
+            destination=ip_network("172.17.0.1/32"),
+            protocol="tcp",
+            ports=(port,),
+        )
+        policy = WorkspaceNetworkPolicy(
+            mode="no-network", infrastructure_endpoints=(endpoint,)
+        )
+        return runner.network_policy_provenance(
+            policy,
+            rollout_manager_host="172.17.0.1",
+            rollout_manager_port=port,
+        )
+
+    first = provenance(43123)
+    second = provenance(43124)
+    assert first["policy_digest"] != second["policy_digest"]
+    assert first["rollout_manager"]["port"] == 43123
+    assert second["infrastructure_endpoints"][0]["ports"] == [43124]
