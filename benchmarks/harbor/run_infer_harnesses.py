@@ -123,8 +123,13 @@ class HarborHarnessEvaluation(HarborEvaluation):
             config=self.harness_config,
             llm=self.metadata.llm,
         )
+        try:
+            endpoint = rollout_manager_endpoint(host, manager.port)
+        except BaseException:
+            manager.stop()
+            raise
         self._prepared_managers[instance.id] = (manager, host)
-        return (rollout_manager_endpoint(host, manager.port),), {}
+        return (endpoint,), {}
 
     def _cleanup_network_infrastructure(self, instance: EvalInstance) -> None:
         prepared = self._prepared_managers.pop(instance.id, None)
