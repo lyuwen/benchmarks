@@ -98,8 +98,10 @@ class SWEBenchHarnessEvaluation(SWEBenchEvaluation):
         logger.debug("[child] harness run has no conversation archive to capture")
 
     def run(self, *, on_result: OnResult | None = None) -> List[EvalOutput]:
-        outputs = super().run(on_result=on_result)
+        # Persist the scope before evaluation starts: an interrupted or failed
+        # run must not keep an unqualified baseline-only digest in metadata.
         annotate_harness_metadata_scope(self.metadata, self.metadata.eval_output_dir)
+        outputs = super().run(on_result=on_result)
         publish_canonical_histories(self.metadata.eval_output_dir, self.output_path)
         return outputs
 

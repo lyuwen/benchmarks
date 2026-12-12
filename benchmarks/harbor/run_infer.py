@@ -1074,9 +1074,23 @@ class HarborEvaluation(Evaluation):
                         f"Environment setup command failed ({result.exit_code}): "
                         f"{command!r}: {result.stderr.strip()[:1000]}"
                     )
-        except Exception:
-            workspace.cleanup()
-            self._cleanup_network_infrastructure(instance)
+        except BaseException:
+            # Release both resources independently: an interruption or a
+            # cleanup failure must not leave the other one behind.
+            try:
+                workspace.cleanup()
+            except Exception:  # pragma: no cover - best effort
+                logger.warning(
+                    "Workspace cleanup after setup failure failed",
+                    exc_info=True,
+                )
+            try:
+                self._cleanup_network_infrastructure(instance)
+            except Exception:  # pragma: no cover - best effort
+                logger.warning(
+                    "Network infrastructure cleanup after setup failure failed",
+                    exc_info=True,
+                )
             raise
         logger.info(
             "Workspace ready for %s (image=%s workdir=%s)",

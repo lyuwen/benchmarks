@@ -314,3 +314,26 @@ def test_evaluate_persists_effective_network_policy_provenance(
 
     assert output.test_result["network_policy"] == provenance
     assert manager.stopped == 1
+
+
+def test_metadata_scope_is_written_before_evaluation_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    import benchmarks.swebench.run_infer as base_runner
+
+    evaluation = make_evaluation(tmp_path)
+
+    def interrupted_run(self, on_result=None):
+        raise RuntimeError("evaluation interrupted")
+
+    monkeypatch.setattr(base_runner.SWEBenchEvaluation, "run", interrupted_run)
+    with pytest.raises(RuntimeError, match="evaluation interrupted"):
+        evaluation.run()
+
+    metadata = json.loads(
+        (tmp_path / "out" / "metadata.json").read_text(encoding="utf-8")
+    )
+    assert metadata["details"]["network_policy_scope"] == "per-instance"
+    assert metadata["details"]["network_policy_digest_scope"] == "requested-baseline"

@@ -470,3 +470,69 @@ def test_prepare_workspace_records_effective_infrastructure_policy(
     assert settings["network_policy_digest"] == policy_digest(
         render_rules(captured["network_policy"])
     )
+
+
+def test_prepare_workspace_interrupt_still_releases_workspace_and_manager(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from ipaddress import ip_network
+
+    import benchmarks.harbor.run_infer as base_module
+    import benchmarks.harbor.run_infer_harnesses as module
+    from openhands.workspace.docker.network_policy import AllowedEndpoint
+
+    dataset = tmp_path / "dataset"
+    write_task(dataset, "task-a", task_toml=_base_commit_task_toml())
+    evaluator = _harness_evaluation(tmp_path, dataset)
+    evaluator.metadata = evaluator.metadata.model_copy(
+        update={"env_setup_commands": ["interrupt-me"]}
+    )
+    evaluator.prepare_instances()
+    task = evaluator._task_set.tasks[0]  # type: ignore[union-attr]
+    instance = EvalInstance(id=task.id, data=task.to_instance_data())
+
+    class FakeManager:
+        port = 43123
+        stopped = 0
+
+        def stop(self):
+            self.stopped += 1
+
+    manager = FakeManager()
+    endpoint = AllowedEndpoint(
+        destination=ip_network("172.17.0.1/32"), protocol="tcp", ports=(43123,)
+    )
+
+    class FakeWorkspace:
+        image_digest = "digest"
+        working_dir = "/app"
+        cleaned = 0
+
+        def execute_command(self, command, **kwargs):
+            raise KeyboardInterrupt
+
+        def cleanup(self):
+            self.cleaned += 1
+
+    workspace = FakeWorkspace()
+    monkeypatch.setattr(
+        module, "prepare_rollout_manager", lambda **kwargs: (manager, "172.17.0.1")
+    )
+    monkeypatch.setattr(module, "rollout_manager_endpoint", lambda host, port: endpoint)
+    monkeypatch.setattr(
+        base_module,
+        "resolve_task_image",
+        lambda task, prefix, trial_dir: SimpleNamespace(
+            reference="img", digest=None, built=False
+        ),
+    )
+    monkeypatch.setattr(base_module, "image_workdir", lambda reference: "/app")
+    monkeypatch.setattr(
+        base_module, "HarborDockerWorkspace", lambda **kwargs: workspace
+    )
+
+    with pytest.raises(KeyboardInterrupt):
+        evaluator.prepare_workspace(instance)
+
+    assert workspace.cleaned == 1
+    assert manager.stopped == 1
