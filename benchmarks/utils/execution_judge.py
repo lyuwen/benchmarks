@@ -20,6 +20,7 @@ from typing import Any, TypeVar
 
 from pydantic import BaseModel, Field
 
+
 logger = logging.getLogger(__name__)
 
 
@@ -121,7 +122,11 @@ def add_judge_args(parser: ArgumentParser, default_judge: str | None = None) -> 
         default=None,
         help=(
             "Enable execution-based judge after the agent finishes. "
-            + (f"Defaults to '{default_judge}' for this benchmark. " if default_judge else "")
+            + (
+                f"Defaults to '{default_judge}' for this benchmark. "
+                if default_judge
+                else ""
+            )
             + "Available judges depend on which benchmark modules have been imported. "
             "The judge result is saved in the history JSON file."
         ),
@@ -176,7 +181,7 @@ def create_judge(args: Namespace) -> ExecutionBasedJudge | None:
         kwargs["force_rebuild"] = force_rebuild
 
     # Judge-specific arguments
-    if name in ("scaleswe", "swerebenchv2", "z021data"):
+    if name in ("scaleswe", "swerebenchv2", "z021data", "denovoswe"):
         docker_image_prefix = getattr(args, "docker_image_prefix", None)
         if docker_image_prefix is not None:
             kwargs["docker_image_prefix"] = docker_image_prefix

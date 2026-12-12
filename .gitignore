@@ -228,3 +228,7 @@ builds/
 
 # Vendored third-party checkouts (e.g. deepseek-harness for reference)
 /thirdparty/
+
+# DeNovoSWE judge scratch directories (created under the repo root and
+# bind-mounted into the evaluation container).
+.denovoswe_judge_*
