@@ -1109,11 +1109,24 @@ uv run python scripts/diagnose_rollout_reasoning.py \
 
 It reports, per trajectory, how many responses carry `reasoning_content`, how
 many request assistant messages carry it, and whether the trajectory dump's
-aligned `reasoning_content` array is complete. Remember that `turns[].request`
-is the effective payload sent to the model backend (so a missing
-`reasoning_content` there is a conversion/replay gap, not a dump issue), while a
-trajectory's strict `messages` intentionally omit `reasoning_content` — it lives
-in the aligned `reasoning_content` array.
+aligned `reasoning_content` array is complete. Missing `reasoning_content` is
+attributed to its source so the protocol matters:
+
+- **replay gap** — the response had reasoning text but the assistant message in
+  the requests does not carry it. For `responses` (Codex) this means the proxy
+  conversion dropped the replayed `reasoning` items; for `chat` (Pi, DeepSeek
+  Harness; passthrough) it means the harness did not replay it.
+- **no reasoning text** — the response itself had no reasoning text (for
+  example the backend reported `reasoning_tokens` without returning reasoning
+  text, as happened once in the DSH smoke run), so there is nothing to replay.
+- **unmatched** — the assistant message does not correspond to a response in
+  this session (e.g. resumed context), so replay cannot be verified.
+
+The script exits non-zero when a replay gap or an unmatched message is found.
+Remember that `turns[].request` is the effective payload sent to the model
+backend (so missing `reasoning_content` there is a replay issue, not a dump
+issue), while a trajectory's strict `messages` intentionally omit
+`reasoning_content` — it lives in the aligned `reasoning_content` array.
 
 ## Troubleshooting
 

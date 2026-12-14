@@ -12,9 +12,19 @@ Blackbox harness runs capture each turn twice in different forms:
 
 For Responses-API harnesses (Codex) the proxy must convert the ``reasoning``
 items the client replays back into ``reasoning_content`` on the corresponding
-assistant messages. This script reports, per trajectory, whether the model's
-reasoning is present in token usage / responses and whether it is forwarded in
-the requests, and prints the per-turn detail that pinpoints a conversion drop.
+assistant messages. Chat-Completions harnesses (Pi, DeepSeek Harness) send
+``reasoning_content`` themselves; the proxy passes their payload through
+unchanged. This script reports, per trajectory, whether the model's reasoning is
+present in responses/token usage and whether it is forwarded in the requests,
+and attributes any missing ``reasoning_content``:
+
+* ``conversion or replay gap`` — the response had reasoning text, but the
+  assistant message sent back to the backend did not carry it;
+* ``no reasoning text`` — the response itself had no reasoning text (e.g. the
+  backend reported ``reasoning_tokens`` without returning reasoning text), so
+  there is nothing to replay;
+* ``unmatched`` — the assistant message does not correspond to any response in
+  the session (e.g. a resumed/context message), so replay cannot be verified.
 
 Usage::
 
@@ -59,9 +69,29 @@ def _preview(text: str, limit: int) -> str:
     return flat if len(flat) <= limit else f"{flat[:limit]}..."
 
 
-def _assistant_message_counts(
-    request: dict[str, Any],
-) -> tuple[int, int]:
+def _assistant_key(message: dict[str, Any]) -> tuple[Any, ...] | None:
+    """Identity of an assistant message across response and replayed history.
+
+    Tool-call ids are the stable link: harnesses preserve them when replaying
+    history but may re-serialize tool-call arguments. Messages without tool
+    calls are matched by flattened text content.
+    """
+    if message.get("role") != "assistant":
+        return None
+    calls = message.get("tool_calls")
+    if isinstance(calls, list) and calls:
+        ids = tuple(
+            str(call.get("id") or "") for call in calls if isinstance(call, dict)
+        )
+        if any(ids):
+            return ("calls", ids)
+    content = message.get("content")
+    if isinstance(content, str):
+        return ("text", content)
+    return ("text", json.dumps(content, ensure_ascii=False, sort_keys=True))
+
+
+def _assistant_message_counts(request: dict[str, Any]) -> tuple[int, int]:
     assistant = 0
     with_reasoning = 0
     for message in request.get("messages") or []:
@@ -113,25 +143,39 @@ def diagnose(path: Path, *, show_turns: bool, preview_chars: int) -> bool:
         if not turns:
             continue
 
+        # Response-side lookup: assistant message key -> response turns.
+        response_turns: dict[tuple[Any, ...], list[tuple[int, bool, str]]] = {}
+        for turn in turns:
+            response = _as_dict(turn.get("response"))
+            key = _assistant_key(response)
+            if key is None:
+                continue
+            response_turns.setdefault(key, []).append(
+                (
+                    int(turn.get("turn_index") or 0),
+                    bool(_reasoning_text(response)),
+                    _reasoning_text(response),
+                )
+            )
+
         response_reasoning_turns = 0
         response_reasoning_chars = 0
         reasoning_tokens = 0
+        tokens_without_text: list[tuple[int, int]] = []
+        reasoning_samples: list[str] = []
         request_assistant = 0
         request_assistant_with_reasoning = 0
-        reasoning_samples: list[str] = []
-        missing_samples: list[str] = []
-        previous_reasoning = ""
+        missing_occurrences: dict[tuple[Any, ...], int] = {}
         turn_rows: list[str] = []
 
         for turn in turns:
             request = _as_dict(turn.get("request"))
             response = _as_dict(turn.get("response"))
             usage = _as_dict(turn.get("usage"))
+            turn_index = int(turn.get("turn_index") or 0)
             response_reasoning = _reasoning_text(response)
-            assistant, assistant_with = _assistant_message_counts(request)
-            request_assistant += assistant
-            request_assistant_with_reasoning += assistant_with
-            reasoning_tokens += _reasoning_tokens(usage)
+            tokens = _reasoning_tokens(usage)
+            reasoning_tokens += tokens
             if response_reasoning:
                 response_reasoning_turns += 1
                 response_reasoning_chars += len(response_reasoning)
@@ -139,29 +183,57 @@ def diagnose(path: Path, *, show_turns: bool, preview_chars: int) -> bool:
                     reasoning_samples.append(
                         _preview(response_reasoning, preview_chars)
                     )
-            if (
-                previous_reasoning
-                and assistant > 0
-                and assistant_with == 0
-                and len(missing_samples) < 2
-            ):
-                missing_samples.append(
-                    f"turn {turn.get('turn_index')}: {assistant} assistant "
-                    f"message(s), none with reasoning_content "
-                    f"(previous response reasoning: "
-                    f"{_preview(previous_reasoning, preview_chars)!r})"
-                )
-            previous_reasoning = response_reasoning
+            elif tokens > 0:
+                tokens_without_text.append((turn_index, tokens))
+
+            assistant = 0
+            assistant_with = 0
+            for message in request.get("messages") or []:
+                if not isinstance(message, dict) or message.get("role") != "assistant":
+                    continue
+                assistant += 1
+                if _reasoning_text(message):
+                    assistant_with += 1
+                else:
+                    key = _assistant_key(message)
+                    if key is not None:
+                        missing_occurrences[key] = missing_occurrences.get(key, 0) + 1
+            request_assistant += assistant
+            request_assistant_with_reasoning += assistant_with
 
             if show_turns:
                 turn_rows.append(
-                    f"  turn {str(turn.get('turn_index')):>3} "
+                    f"  turn {turn_index:>3} "
                     f"msgs={len(request.get('messages') or []):>3} "
                     f"assistant={assistant:>2} with_reasoning={assistant_with:>2} "
                     f"resp_reasoning_chars={len(response_reasoning):>5} "
-                    f"reasoning_tokens={_reasoning_tokens(usage):>4} "
+                    f"reasoning_tokens={tokens:>4} "
                     f"finish={turn.get('finish_reason')}"
                 )
+
+        # Attribute each distinct missing assistant message to its response.
+        gap_occurrences = 0
+        gap_messages: list[str] = []
+        no_text_occurrences = 0
+        no_text_turns: set[int] = set()
+        unmatched_occurrences = 0
+        for key, occurrences in missing_occurrences.items():
+            sources = response_turns.get(key, [])
+            replayable = [source for source in sources if source[1]]
+            if replayable:
+                gap_occurrences += occurrences
+                turn_numbers = ",".join(str(src[0]) for src in replayable)
+                if len(gap_messages) < 3:
+                    gap_messages.append(
+                        f"{occurrences}x assistant message from response "
+                        f"turn(s) {turn_numbers} "
+                        f"({_preview(replayable[0][2], preview_chars)!r})"
+                    )
+            elif sources:
+                no_text_occurrences += occurrences
+                no_text_turns.update(src[0] for src in sources)
+            else:
+                unmatched_occurrences += occurrences
 
         aligned = traj.get("reasoning_content") or []
         aligned_non_null = sum(1 for value in aligned if value)
@@ -175,15 +247,41 @@ def diagnose(path: Path, *, show_turns: bool, preview_chars: int) -> bool:
             f"reasoning_content ({response_reasoning_chars} chars, "
             f"{reasoning_tokens} reasoning tokens)"
         )
+        if tokens_without_text:
+            listed = ", ".join(
+                f"turn {turn_index} ({tokens} tokens)"
+                for turn_index, tokens in tokens_without_text[:6]
+            )
+            print(
+                f"  note: {len(tokens_without_text)} response(s) reported "
+                f"reasoning tokens without reasoning text: {listed}"
+            )
         print(
-            f"  requests: {request_assistant} assistant message(s), "
+            f"  requests: {request_assistant} assistant message occurrence(s), "
             f"{request_assistant_with_reasoning} with reasoning_content"
         )
+        if missing_occurrences:
+            print(
+                f"  missing reasoning_content: {sum(missing_occurrences.values())} "
+                f"occurrence(s) across {len(missing_occurrences)} distinct "
+                f"assistant message(s): "
+                f"{gap_occurrences} replayable, {no_text_occurrences} with no "
+                f"reasoning text in their response, "
+                f"{unmatched_occurrences} unmatched"
+            )
+            if no_text_turns:
+                print(
+                    "    no reasoning text to replay (response turn(s) "
+                    f"{', '.join(str(t) for t in sorted(no_text_turns))})"
+                )
+            for sample in gap_messages:
+                print(f"    replay gap: {sample}")
         print(
             f"  trajectory dump: aligned reasoning_content array has "
             f"{aligned_non_null}/{assistant_in_trajectory} assistant entries"
         )
 
+        is_responses = "responses" in protocols
         if response_reasoning_turns == 0:
             print(
                 "  verdict: no model reasoning captured in responses "
@@ -194,31 +292,46 @@ def diagnose(path: Path, *, show_turns: bool, preview_chars: int) -> bool:
                 "  verdict: responses carry reasoning, but the requests contain "
                 "no assistant history yet (single-turn or first turn only)"
             )
-        elif request_assistant_with_reasoning == 0:
-            healthy = False
-            print(
-                "  verdict: MISSING — responses carry reasoning, but no request "
-                "assistant message has reasoning_content: the proxy dropped it "
-                "during protocol conversion (Responses `reasoning` items are "
-                "not replayed as `reasoning_content`)"
-            )
-        elif request_assistant_with_reasoning < request_assistant:
-            print(
-                "  verdict: PARTIAL — "
-                f"{request_assistant_with_reasoning}/{request_assistant} request "
-                "assistant messages carry reasoning_content (some turns had no "
-                "prior reasoning or it was dropped)"
-            )
+        elif gap_occurrences == 0 and unmatched_occurrences == 0:
+            if missing_occurrences:
+                print(
+                    "  verdict: OK — all reasoning returned by the model is "
+                    "replayed; the only assistant message(s) without "
+                    "reasoning_content come from responses that had no "
+                    "reasoning text (nothing to replay)"
+                )
+            else:
+                print(
+                    "  verdict: OK — every request assistant message carries "
+                    "reasoning_content"
+                )
         else:
+            healthy = False
+            if is_responses:
+                cause = (
+                    "the proxy dropped it during Responses → Chat-Completions "
+                    "conversion (replayed `reasoning` items become no "
+                    "`reasoning_content`)"
+                )
+            else:
+                cause = (
+                    "the harness did not replay it (chat protocol is a "
+                    "passthrough; the proxy sends the harness payload unchanged)"
+                )
             print(
-                "  verdict: OK — every request assistant message carries "
-                "reasoning_content"
+                f"  verdict: MISSING/PARTIAL — {gap_occurrences} assistant "
+                f"message occurrence(s) from responses that had reasoning text "
+                f"lack reasoning_content: {cause}"
             )
+            if unmatched_occurrences:
+                print(
+                    f"  also {unmatched_occurrences} assistant message "
+                    "occurrence(s) without reasoning_content could not be "
+                    "matched to a response in this session"
+                )
 
         if reasoning_samples:
             print("  sample response reasoning:", reasoning_samples[0])
-        for sample in missing_samples:
-            print("  missing replay:", sample)
         if show_turns:
             print("\n".join(turn_rows))
 
