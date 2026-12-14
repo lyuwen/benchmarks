@@ -82,6 +82,8 @@ class RolloutManagerConfig:
     request_params: dict[str, Any] = field(default_factory=dict)
     log_upstream_requests: str = "off"
     log_upstream_max_chars: int = 20000
+    log_client_requests: str = "off"
+    log_client_max_chars: int = 20000
     request_timeout_sec: float = 900.0
     finish_wait_sec: float = 60.0
     start_timeout_sec: float = 90.0
@@ -147,6 +149,15 @@ def rollout_manager_command(config: RolloutManagerConfig) -> list[str]:
                 config.log_upstream_requests,
                 "--log-upstream-max-chars",
                 str(config.log_upstream_max_chars),
+            ]
+        )
+    if config.log_client_requests != "off":
+        argv.extend(
+            [
+                "--log-client-requests",
+                config.log_client_requests,
+                "--log-client-max-chars",
+                str(config.log_client_max_chars),
             ]
         )
     return argv

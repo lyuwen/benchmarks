@@ -747,12 +747,30 @@ def _responses_tool_choice_to_chat(tool_choice: Any) -> Any:
     return None
 
 
+def _reasoning_item_text(item: dict[str, Any]) -> str:
+    """Extract replayable reasoning text from a Responses ``reasoning`` item.
+
+    Clients such as Codex replay prior model reasoning as a ``reasoning`` item
+    whose summary/content carries the text (``encrypted_content`` alone is
+    opaque and is ignored). Chat-Completions backends expect that text as
+    ``reasoning_content`` on the assistant message of the same turn.
+    """
+    for key in ("content", "summary"):
+        text = flatten_content(item.get(key))
+        if text:
+            return text
+    return ""
+
+
 def _responses_input_to_messages(items: Any) -> list[dict[str, Any]]:
     """Convert Responses ``input`` items into chat-completions messages.
 
     The Responses wire flattens one assistant turn into a message item plus one
     item per function call, so consecutive function-call items are accumulated
-    back into a single assistant message before it is emitted.
+    back into a single assistant message before it is emitted. Prior
+    ``reasoning`` items are replayed as ``reasoning_content`` on the assistant
+    message of the same turn, which is what Chat-Completions backends (e.g.
+    DeepSeek thinking models with tool calls) expect to see in the history.
     """
     if isinstance(items, str):
         return [{"role": "user", "content": items}]
@@ -761,17 +779,31 @@ def _responses_input_to_messages(items: Any) -> list[dict[str, Any]]:
 
     messages: list[dict[str, Any]] = []
     pending: dict[str, Any] | None = None
+    pending_reasoning: list[str] = []
+
+    def take_reasoning() -> list[str]:
+        nonlocal pending_reasoning
+        reasoning = pending_reasoning
+        pending_reasoning = []
+        return reasoning
 
     def flush() -> None:
         nonlocal pending
         if pending is not None:
             messages.append(pending)
             pending = None
+        # Reasoning that is not followed by assistant output has no
+        # Chat-Completions representation; drop it instead of emitting an
+        # empty assistant message.
+        take_reasoning()
 
     def ensure_pending() -> dict[str, Any]:
         nonlocal pending
         if pending is None:
             pending = {"role": "assistant", "content": ""}
+            reasoning = take_reasoning()
+            if reasoning:
+                pending["reasoning_content"] = "\n\n".join(reasoning)
         return pending
 
     for item in items:
@@ -795,15 +827,25 @@ def _responses_input_to_messages(items: Any) -> list[dict[str, Any]]:
             if role == "developer":
                 role = "system"
             if role == "assistant":
+                reasoning = take_reasoning()
                 flush()
                 pending = {"role": "assistant", "content": content}
+                if reasoning:
+                    pending["reasoning_content"] = "\n\n".join(reasoning)
             else:
                 flush()
                 messages.append({"role": str(role), "content": content})
         elif item_type == "reasoning":
-            # Prior reasoning is not replayed: Responses clients may only carry
-            # an encrypted blob, and chat backends treat it as optional context.
-            continue
+            text = _reasoning_item_text(item)
+            if not text:
+                continue
+            if pending is not None:
+                # Reasoning emitted after the assistant turn was opened (e.g.
+                # between two function calls) belongs to the same message.
+                existing = pending.get("reasoning_content")
+                pending["reasoning_content"] = f"{existing}\n\n{text}" if existing else text
+            else:
+                pending_reasoning.append(text)
         elif item_type == "function_call":
             assistant = ensure_pending()
             assistant.setdefault("tool_calls", []).append(

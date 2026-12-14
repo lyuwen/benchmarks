@@ -468,7 +468,11 @@ provider into `$CODEX_HOME/config.toml` whose `base_url` is the capture proxy
 key (`env_key`). The proxy implements `/v1/responses` and converts the traffic
 to OpenAI Chat-Completions for the benchmark backend in both directions. The
 vendored proxy normalizes Codex's `developer` messages to the Chat-Completions
-`system` role, which most open-model chat templates require.
+`system` role, which most open-model chat templates require, and replays the
+prior `reasoning` items Codex sends in the Responses `input` as
+`reasoning_content` on the corresponding assistant messages — the model backend
+therefore sees the previous turns' reasoning, as DeepSeek-style thinking models
+with tool calls expect.
 
 - **Permissions:** `--harness-permission-mode` maps onto Codex sandbox modes:
   `danger-full-access` / `bypassPermissions` / `auto` → unrestricted (default
@@ -1073,11 +1077,50 @@ Lines appear in
 and tool-result content, so treat these logs with the same care as the
 trajectory exports.
 
+### Debugging protocol conversion (raw agent requests)
+
+`--rollout-log-client` logs the **raw request the harness sent**, before the
+rollout manager converts it (e.g. Codex's Responses `input` items, including
+replayed `reasoning` items and tool calls). Pair it with
+`--rollout-log-upstream full` to compare what the harness sent with what the
+model backend received:
+
+```bash
+uv run swebench-infer-harnesses .llm_config/model.json \
+  --rollout-log-client summary \
+  --rollout-log-upstream full --rollout-log-upstream-max-chars 50000
+```
+
+`--rollout-log-client summary` logs method/protocol/body keys and
+message/item/tool counts; `--rollout-log-client full` logs redacted headers and
+the raw JSON body (truncated with `--rollout-log-client-max-chars`, default
+20000; `0` = unlimited). Lines appear as `client request: POST ...` in the
+per-instance rollout-manager log; credentials are always redacted, but the body
+contains prompt/tool content.
+
+To check whether model reasoning is being replayed into subsequent requests,
+run the diagnostic over one or more rollout exports (or history dumps):
+
+```bash
+uv run python scripts/diagnose_rollout_reasoning.py \
+  <eval_output_dir>/harnesses/codex/rollout/<instance>.attempt1.json
+# add --turns for a per-turn table and --preview-chars N for longer samples
+```
+
+It reports, per trajectory, how many responses carry `reasoning_content`, how
+many request assistant messages carry it, and whether the trajectory dump's
+aligned `reasoning_content` array is complete. Remember that `turns[].request`
+is the effective payload sent to the model backend (so a missing
+`reasoning_content` there is a conversion/replay gap, not a dump issue), while a
+trajectory's strict `messages` intentionally omit `reasoning_content` — it lives
+in the aligned `reasoning_content` array.
+
 ## Troubleshooting
 
 | Symptom | Cause / fix |
 | --- | --- |
 | `Cannot use --dangerously-skip-permissions as root` | The adapter sets `IS_SANDBOX=1`; if you removed it, restore it or run as non-root |
+| Model reasoning missing from later Codex requests | Fixed by replaying Responses `reasoning` items as `reasoning_content`; verify with `scripts/diagnose_rollout_reasoning.py` and inspect raw traffic with `--rollout-log-client full` |
 | `rollout-manager` not installed | Run `uv sync` (it is a core dependency) |
 | `harness binary ... does not run in the task container` | Wrong `--harness-platform`, musl vs glibc image, or a non-Linux container |
 | DeepSeek Harness runtime fails with a glibc error | The published runtime wheel is manylinux (glibc) only; use a glibc image or seed a payload built for that platform with `harness-prepare --harness deepseek-harness --wheel ...` |

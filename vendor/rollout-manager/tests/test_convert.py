@@ -378,6 +378,114 @@ def test_responses_input_to_chat_groups_function_calls():
     assert request["tools"][0]["function"]["name"] == "bash"
 
 
+def test_responses_reasoning_replays_as_reasoning_content():
+    body = {
+        "model": "gpt-like",
+        "input": [
+            {"type": "message", "role": "user", "content": "fix it"},
+            {
+                "type": "reasoning",
+                "id": "rs_1",
+                "summary": [{"type": "summary_text", "text": "REASON-1"}],
+                "content": None,
+                "encrypted_content": None,
+            },
+            {
+                "type": "function_call",
+                "call_id": "call_1",
+                "name": "exec_command",
+                "arguments": '{"cmd": "ls"}',
+            },
+            {"type": "function_call_output", "call_id": "call_1", "output": "ok"},
+            {
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "done"}],
+            },
+        ],
+    }
+    messages = responses_to_chat_request(body)["messages"]
+    assert messages[0] == {"role": "user", "content": "fix it"}
+    assert messages[1]["role"] == "assistant"
+    assert messages[1]["reasoning_content"] == "REASON-1"
+    assert messages[1]["tool_calls"][0]["function"]["name"] == "exec_command"
+    assert messages[2] == {"role": "tool", "tool_call_id": "call_1", "content": "ok"}
+    assert messages[3] == {"role": "assistant", "content": "done"}
+
+
+def test_responses_reasoning_attaches_to_assistant_message_item():
+    body = {
+        "input": [
+            {"type": "message", "role": "user", "content": "q"},
+            {
+                "type": "reasoning",
+                "summary": [{"type": "summary_text", "text": "THINK"}],
+                "content": None,
+            },
+            {"type": "message", "role": "assistant", "content": "answer"},
+            {"type": "message", "role": "user", "content": "next"},
+        ]
+    }
+    messages = responses_to_chat_request(body)["messages"]
+    assert messages[1] == {
+        "role": "assistant",
+        "content": "answer",
+        "reasoning_content": "THINK",
+    }
+    assert messages[2] == {"role": "user", "content": "next"}
+
+
+def test_responses_reasoning_content_blocks_and_opaque_only():
+    content_block = {
+        "input": [
+            {"type": "message", "role": "user", "content": "q"},
+            {
+                "type": "reasoning",
+                "content": [{"type": "reasoning_text", "text": "CONTENT-THINK"}],
+                "summary": [],
+            },
+            {"type": "function_call", "call_id": "c1", "name": "bash", "arguments": "{}"},
+        ]
+    }
+    messages = responses_to_chat_request(content_block)["messages"]
+    assert messages[1]["reasoning_content"] == "CONTENT-THINK"
+
+    opaque_only = {
+        "input": [
+            {"type": "message", "role": "user", "content": "q"},
+            {
+                "type": "reasoning",
+                "summary": [],
+                "content": None,
+                "encrypted_content": "opaque-blob",
+            },
+            {"type": "function_call", "call_id": "c1", "name": "bash", "arguments": "{}"},
+        ]
+    }
+    messages = responses_to_chat_request(opaque_only)["messages"]
+    assert "reasoning_content" not in messages[1]
+
+
+def test_responses_multiple_reasoning_items_join_and_orphans_drop():
+    body = {
+        "input": [
+            {"type": "reasoning", "summary": [{"type": "summary_text", "text": "one"}]},
+            {
+                "type": "reasoning",
+                "content": [{"type": "reasoning_text", "text": "two"}],
+            },
+            {"type": "function_call", "call_id": "c1", "name": "bash", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "c1", "output": "ok"},
+            {"type": "reasoning", "summary": [{"type": "summary_text", "text": "orphan"}]},
+            {"type": "message", "role": "user", "content": "next"},
+        ]
+    }
+    messages = responses_to_chat_request(body)["messages"]
+    assert messages[0]["reasoning_content"] == "one\n\ntwo"
+    assert messages[1]["role"] == "tool"
+    assert messages[2] == {"role": "user", "content": "next"}
+
+
 def test_responses_developer_messages_normalize_to_system():
     body = {
         "model": "gpt-like",
@@ -445,4 +553,5 @@ def test_responses_replay_matches_recorded_reply():
     request = responses_to_chat_request({"input": replay_input})
     canonical = canonicalize_messages(request["messages"])
     assert message_identity(canonical[1]) == message_identity(canonical_reply_message(reply))
+    assert canonical[1].get("reasoning_content") == "hmm"
     assert canonical[2] == {"role": "tool", "tool_call_id": "call_1", "content": "42"}

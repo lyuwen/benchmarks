@@ -121,6 +121,21 @@ def test_command_forwards_upstream_logging(tmp_path: Path) -> None:
     )
 
 
+def test_command_forwards_client_logging(tmp_path: Path) -> None:
+    argv = rollout_manager_command(
+        make_config(
+            tmp_path,
+            log_client_requests="full",
+            log_client_max_chars=7000,
+        )
+    )
+    index = argv.index("--log-client-requests")
+    assert argv[index + 1] == "full"
+    index = argv.index("--log-client-max-chars")
+    assert argv[index + 1] == "7000"
+    assert "--log-client-requests" not in rollout_manager_command(make_config(tmp_path))
+
+
 def test_normalize_upstream_base_url() -> None:
     assert normalize_upstream_base_url("https://api.example.com") == (
         "https://api.example.com/v1"

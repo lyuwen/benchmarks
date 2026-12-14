@@ -28,6 +28,17 @@ being fetched from GitHub at `uv sync` time.
   sends its instructions as `developer` messages, and most open-model chat
   templates only accept `system`. Chat-Completions passthrough traffic is
   untouched.
+- Responses API → Chat-Completions conversion replays prior `reasoning` items
+  (the summary/content text; opaque `encrypted_content` is ignored) as
+  `reasoning_content` on the assistant message of the same turn. Codex sends
+  its previous reasoning back in the Responses `input`; without this replay the
+  model backend never sees the reasoning it produced on earlier turns (notably
+  DeepSeek-style thinking models with tool calls). Orphan reasoning items that
+  are not followed by assistant output are dropped.
+- `--log-client-requests {summary,full}` and `--log-client-max-chars`: opt-in
+  logging of the raw agent request before protocol conversion (e.g. Responses
+  `input` items), complementing `--log-upstream-requests` for debugging harness
+  message conversion. Credential headers are always redacted.
 
 ## Updating / upstreaming
 

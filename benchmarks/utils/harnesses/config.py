@@ -350,6 +350,22 @@ class HarnessConfig(BaseModel):
             "Maximum request-body characters logged in 'full' mode (0 = unlimited)"
         ),
     )
+    rollout_log_client_requests: Literal["off", "summary", "full"] = Field(
+        default="off",
+        description=(
+            "Log the raw agent requests before the rollout manager converts them: "
+            "'summary' (shape only) or 'full' (redacted headers + body, truncated "
+            "to rollout_log_client_max_chars). Useful for debugging harness "
+            "message conversion (e.g. Responses reasoning items replayed by Codex)"
+        ),
+    )
+    rollout_log_client_max_chars: int = Field(
+        default=20000,
+        ge=0,
+        description=(
+            "Maximum raw-request body characters logged in 'full' mode (0 = unlimited)"
+        ),
+    )
     write_streamlined_history: bool = Field(
         default=True,
         description=(
@@ -728,6 +744,26 @@ def add_harness_args(parser: ArgumentParser) -> None:
         ),
     )
     group.add_argument(
+        "--rollout-log-client",
+        choices=["off", "summary", "full"],
+        default="off",
+        help=(
+            "Log the raw agent requests before the rollout manager converts "
+            "them: 'summary' logs method/protocol/body shape, 'full' logs "
+            "redacted headers and the raw body (e.g. the Responses input items "
+            "Codex sends, including replayed reasoning items)"
+        ),
+    )
+    group.add_argument(
+        "--rollout-log-client-max-chars",
+        type=int,
+        default=20000,
+        help=(
+            "Maximum body characters logged by --rollout-log-client full "
+            "(0 = unlimited, default 20000)"
+        ),
+    )
+    group.add_argument(
         "--exclude-request-classes",
         type=str,
         default=DEFAULT_EXCLUDE_REQUEST_CLASSES,
@@ -856,6 +892,8 @@ def harness_config_from_args(args: Any) -> HarnessConfig:
         write_streamlined_history=args.write_streamlined_history,
         rollout_log_upstream=args.rollout_log_upstream,
         rollout_log_upstream_max_chars=args.rollout_log_upstream_max_chars,
+        rollout_log_client_requests=args.rollout_log_client,
+        rollout_log_client_max_chars=args.rollout_log_client_max_chars,
         skip_image_pull=args.skip_image_pull,
         memory_file=args.harness_memory_file,
         memory_target=args.harness_memory_target,
@@ -879,6 +917,8 @@ def validate_harness_args(parser: ArgumentParser, args: Any) -> None:
         parser.error("--harness-context-window must be >= 0")
     if args.rollout_log_upstream_max_chars < 0:
         parser.error("--rollout-log-upstream-max-chars must be >= 0")
+    if args.rollout_log_client_max_chars < 0:
+        parser.error("--rollout-log-client-max-chars must be >= 0")
     allowed_platforms = HARNESS_PLATFORMS_BY_HARNESS.get(
         args.harness, HARNESS_PLATFORMS
     )

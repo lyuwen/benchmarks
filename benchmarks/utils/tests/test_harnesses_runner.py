@@ -477,6 +477,8 @@ def test_start_rollout_manager_passes_request_params(
         request_params={"temperature": 0.4, "reasoning_effort": "high"},
         rollout_log_upstream="full",
         rollout_log_upstream_max_chars=5000,
+        rollout_log_client_requests="full",
+        rollout_log_client_max_chars=7000,
     )
     runner._start_rollout_manager(
         workspace=cast(Any, workspace),
@@ -501,6 +503,8 @@ def test_start_rollout_manager_passes_request_params(
     assert manager_config.host == "172.17.0.1"
     assert manager_config.log_upstream_requests == "full"
     assert manager_config.log_upstream_max_chars == 5000
+    assert manager_config.log_client_requests == "full"
+    assert manager_config.log_client_max_chars == 7000
 
 
 def test_untracked_project_memory_paths_skips_tracked_memory_files() -> None:

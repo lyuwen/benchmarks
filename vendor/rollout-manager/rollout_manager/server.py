@@ -174,6 +174,11 @@ class Config:
     # plus the request body, truncated to log_upstream_max_chars).
     log_upstream_requests: str = "off"
     log_upstream_max_chars: int = 20000
+    # Opt-in debug logging of the raw agent requests before protocol
+    # conversion (e.g. the Responses input items Codex replays, including
+    # reasoning items). Same modes/truncation as the upstream logger.
+    log_client_requests: str = "off"
+    log_client_max_chars: int = 20000
 
     @property
     def upstream_base(self) -> str:
@@ -244,6 +249,51 @@ def _log_upstream_request(
         url,
         json.dumps(_redacted_headers(headers), sort_keys=True),
         body,
+    )
+
+
+def _log_client_request(
+    config: Config,
+    *,
+    protocol: str,
+    request: web.Request,
+    body: dict[str, Any],
+) -> None:
+    """Log the raw agent request before protocol conversion (opt-in).
+
+    Unlike ``--log-upstream-requests`` (which logs the converted
+    Chat-Completions payload), this shows exactly what the harness sent: for
+    Codex, the Responses ``input`` items including replayed ``reasoning`` items.
+    """
+    mode = config.log_client_requests
+    if mode == "off":
+        return
+    input_items = body.get("input")
+    messages = body.get("messages")
+    if mode == "summary":
+        logger.info(
+            "client request: %s %s protocol=%s body_keys=%s messages=%s input_items=%s tools=%d",
+            request.method,
+            request.path,
+            protocol,
+            sorted(body),
+            len(messages) if isinstance(messages, list) else None,
+            len(input_items) if isinstance(input_items, list) else None,
+            len(body.get("tools") or []),
+        )
+        return
+    body_text = json.dumps(body, ensure_ascii=False)
+    limit = config.log_client_max_chars
+    if limit and len(body_text) > limit:
+        body_text = f"{body_text[:limit]}... <truncated {len(body_text) - limit} chars>"
+    headers = [(str(name), str(value)) for name, value in request.headers.items()]
+    logger.info(
+        "client request: %s %s protocol=%s\nheaders=%s\nbody=%s",
+        request.method,
+        request.path,
+        protocol,
+        json.dumps(_redacted_headers(headers), sort_keys=True),
+        body_text,
     )
 
 
@@ -398,6 +448,8 @@ class RolloutProxy:
     ) -> web.StreamResponse:
         try:
             body = await (_read_optional_json(request) if allow_empty_body else _read_json(request))
+            if not allow_empty_body:
+                _log_client_request(self.config, protocol=protocol, request=request, body=body)
             return await handler(request, body)
         except WebError as exc:
             return _error_response(protocol, exc.status, exc.message)
@@ -1016,6 +1068,23 @@ def _build_parser() -> argparse.ArgumentParser:
         default=20000,
         help=("Maximum body characters logged by --log-upstream-requests full (0 = unlimited, default 20000)."),
     )
+    parser.add_argument(
+        "--log-client-requests",
+        choices=list(UPSTREAM_LOG_MODES),
+        default="off",
+        help=(
+            "Log the raw agent requests before protocol conversion: 'summary' "
+            "logs method/protocol/body shape, 'full' also logs redacted headers "
+            "and the request body (default: off). Useful for debugging harness "
+            "message conversion (e.g. Responses reasoning replay)."
+        ),
+    )
+    parser.add_argument(
+        "--log-client-max-chars",
+        type=int,
+        default=20000,
+        help=("Maximum body characters logged by --log-client-requests full (0 = unlimited, default 20000)."),
+    )
     parser.add_argument("--log-level", default="INFO", help="Logging level (default INFO).")
     return parser
 
@@ -1046,6 +1115,8 @@ def main(argv: list[str] | None = None) -> None:
         parser.error(str(exc))
     if args.log_upstream_max_chars < 0:
         parser.error("--log-upstream-max-chars must be >= 0")
+    if args.log_client_max_chars < 0:
+        parser.error("--log-client-max-chars must be >= 0")
 
     session_id = args.session_id or os.environ.get("ROLLOUT_SESSION_ID") or f"run-{secrets.token_hex(4)}"
     output = args.output or str(Path(args.output_dir) / f"{_safe_stem(session_id)}.json")
@@ -1069,6 +1140,8 @@ def main(argv: list[str] | None = None) -> None:
         request_params=request_params,
         log_upstream_requests=args.log_upstream_requests,
         log_upstream_max_chars=args.log_upstream_max_chars,
+        log_client_requests=args.log_client_requests,
+        log_client_max_chars=args.log_client_max_chars,
     )
     app = build_app(config)
     logger.info("starting rollout manager for session %s on %s:%d", session_id, config.host, config.port)

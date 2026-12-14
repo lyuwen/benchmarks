@@ -71,6 +71,7 @@ def validate_namespace(**overrides: Any) -> SimpleNamespace:
         "harness_compaction_threshold": 80,
         "harness_context_window": 200_000,
         "rollout_log_upstream_max_chars": 20_000,
+        "rollout_log_client_max_chars": 20_000,
         "harness_platform": None,
         "harness_permission_mode": None,
         "harness_bare": False,

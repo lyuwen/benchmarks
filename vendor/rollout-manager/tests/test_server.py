@@ -1400,3 +1400,89 @@ def test_log_upstream_requests_summary_and_truncation(tmp_path, caplog):
     assert "truncated" in text
     assert "summary-prompt" not in text  # summary does not log the body
     assert "messages=1" in text
+
+
+def test_log_client_requests_full_logs_raw_responses_input(tmp_path, caplog):
+    upstream = FakeUpstream()
+    upstream.reply(content="ok")
+    output = tmp_path / "session.json"
+
+    async def scenario():
+        async with _serve(upstream.app()) as upstream_url:
+            config = _config(
+                upstream_url,
+                output,
+                log_client_requests="full",
+                log_client_max_chars=0,
+            )
+            async with _serve(build_app(config)) as proxy_url:
+                async with aiohttp.ClientSession() as client:
+                    await client.post(
+                        f"{proxy_url}/v1/responses",
+                        headers={"Authorization": "Bearer raw-client-secret"},
+                        json={
+                            "model": "gpt-like",
+                            "input": [
+                                {"type": "message", "role": "user", "content": "hi"},
+                                {
+                                    "type": "reasoning",
+                                    "summary": [
+                                        {
+                                            "type": "summary_text",
+                                            "text": "RAW-REASONING-MARKER",
+                                        }
+                                    ],
+                                    "content": None,
+                                },
+                                {
+                                    "type": "function_call",
+                                    "call_id": "call_1",
+                                    "name": "bash",
+                                    "arguments": "{}",
+                                },
+                            ],
+                        },
+                    )
+                    await (await client.post(f"{proxy_url}/rollout/finish", json={})).json()
+
+    with caplog.at_level(logging.INFO, logger="rollout_manager.server"):
+        asyncio.run(scenario())
+
+    text = caplog.text
+    assert "client request: POST /v1/responses protocol=responses" in text
+    assert "RAW-REASONING-MARKER" in text
+    assert "input_items" not in text or "body=" in text
+    assert "raw-client-secret" not in text
+    assert "<redacted>" in text
+
+
+def test_log_client_requests_summary_hides_body(tmp_path, caplog):
+    upstream = FakeUpstream()
+    upstream.reply(content="ok")
+    output = tmp_path / "session.json"
+
+    async def scenario():
+        async with _serve(upstream.app()) as upstream_url:
+            config = _config(
+                upstream_url,
+                output,
+                log_client_requests="summary",
+            )
+            async with _serve(build_app(config)) as proxy_url:
+                async with aiohttp.ClientSession() as client:
+                    await client.post(
+                        f"{proxy_url}/v1/responses",
+                        json={
+                            "model": "gpt-like",
+                            "input": [{"type": "message", "role": "user", "content": "summary-marker"}],
+                        },
+                    )
+                    await (await client.post(f"{proxy_url}/rollout/finish", json={})).json()
+
+    with caplog.at_level(logging.INFO, logger="rollout_manager.server"):
+        asyncio.run(scenario())
+
+    text = caplog.text
+    assert "client request: POST /v1/responses protocol=responses" in text
+    assert "input_items=1" in text
+    assert "summary-marker" not in text  # summary does not log the body
