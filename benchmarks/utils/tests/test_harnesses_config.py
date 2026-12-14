@@ -76,6 +76,7 @@ def validate_namespace(**overrides: Any) -> SimpleNamespace:
         "harness_bare": False,
         "harness_auto_mode_model": None,
         "harness_max_turns": None,
+        "harness_max_output_tokens": None,
         "harness_env": [],
         "harness_header": [],
         "request_params": None,
@@ -124,3 +125,72 @@ def test_validate_deepseek_harness_rejects_claude_only_flags() -> None:
             validate_harness_args(
                 parser, validate_namespace(harness="deepseek-harness", **overrides)
             )
+
+
+def test_supported_harnesses_include_new_adapters() -> None:
+    from benchmarks.utils.harnesses.config import (
+        DEFAULT_CODEX_VERSION,
+        DEFAULT_HARNESS_VERSIONS,
+        DEFAULT_PI_VERSION,
+        SUPPORTED_HARNESSES,
+    )
+
+    assert {"claude-code", "codex", "deepseek-harness", "pi"} <= set(
+        SUPPORTED_HARNESSES
+    )
+    assert DEFAULT_HARNESS_VERSIONS["codex"] == DEFAULT_CODEX_VERSION
+    assert DEFAULT_HARNESS_VERSIONS["pi"] == DEFAULT_PI_VERSION
+
+
+def test_validate_codex_harness_platform_and_permission() -> None:
+    parser = ArgumentParser()
+    with pytest.raises(SystemExit):
+        validate_harness_args(
+            parser,
+            validate_namespace(harness="codex", harness_platform="linux-x64-musl"),
+        )
+    validate_harness_args(
+        parser,
+        validate_namespace(
+            harness="codex",
+            harness_platform="linux-x64",
+            harness_permission_mode="workspace-write",
+        ),
+    )
+    validate_harness_args(
+        parser,
+        validate_namespace(harness="codex", harness_permission_mode="auto"),
+    )
+
+
+def test_validate_codex_harness_rejects_unsupported_flags() -> None:
+    parser = ArgumentParser()
+    for overrides in (
+        {"harness_bare": True},
+        {"harness_auto_mode_model": "claude-opus-4-6"},
+        {"harness_max_turns": 20},
+        {"harness_max_output_tokens": 4096},
+    ):
+        with pytest.raises(SystemExit):
+            validate_harness_args(
+                parser, validate_namespace(harness="codex", **overrides)
+            )
+
+
+def test_validate_pi_harness_rejects_permissions_and_claude_flags() -> None:
+    parser = ArgumentParser()
+    # Pi has no permission system.
+    with pytest.raises(SystemExit):
+        validate_harness_args(
+            parser, validate_namespace(harness="pi", harness_permission_mode="plan")
+        )
+    for overrides in (
+        {"harness_bare": True},
+        {"harness_auto_mode_model": "claude-opus-4-6"},
+        {"harness_max_turns": 20},
+    ):
+        with pytest.raises(SystemExit):
+            validate_harness_args(parser, validate_namespace(harness="pi", **overrides))
+    validate_harness_args(
+        parser, validate_namespace(harness="pi", harness_platform="linux-arm64")
+    )

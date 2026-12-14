@@ -73,7 +73,7 @@ def test_seed_checksum_mismatch(tmp_path: Path) -> None:
 def test_seed_rejects_small_file_with_tarball_hint(tmp_path: Path) -> None:
     config = make_config(tmp_path)
     binary = write_binary(tmp_path, name="claude.tgz", blob=b"tiny")
-    with pytest.raises(DistributionError, match="npm tarball"):
+    with pytest.raises(DistributionError, match="archive"):
         prepare.seed_distribution(config, binary)
 
 
@@ -308,3 +308,55 @@ def test_wheel_flag_requires_deepseek_harness(
                 str(tmp_path / "cache"),
             ]
         )
+
+
+def test_seed_uses_the_harness_binary_name(tmp_path: Path) -> None:
+    for harness, version, binary_name in (
+        ("codex", "0.177.4", "codex"),
+        ("pi", "1.10.0", "pi"),
+    ):
+        config = HarnessConfig(
+            name=harness,
+            version=version,
+            platform="linux-arm64",
+            cache_dir=str(tmp_path / "cache" / harness),
+        )
+        source_dir = tmp_path / harness
+        source_dir.mkdir(parents=True, exist_ok=True)
+        binary = write_binary(source_dir, name="downloaded")
+        distribution = prepare.seed_distribution(config, binary)
+        assert distribution.binary_path.name == binary_name
+        manifest = json.loads((distribution.directory / "manifest.json").read_text())
+        assert manifest["harness"] == harness
+        assert manifest["binary"] == binary_name
+        assert manifest["files"] == [binary_name]
+        assert prepare.check_distribution(config) is not None
+
+
+def test_check_mode_reports_codex_and_pi_versions(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from benchmarks.utils.harnesses.config import (
+        DEFAULT_CODEX_VERSION,
+        DEFAULT_PI_VERSION,
+    )
+
+    for harness, version in (
+        ("codex", DEFAULT_CODEX_VERSION),
+        ("pi", DEFAULT_PI_VERSION),
+    ):
+        exit_code = prepare.main(
+            [
+                "--harness",
+                harness,
+                "--harness-platform",
+                "linux-x64",
+                "--harness-cache-dir",
+                str(tmp_path / "cache"),
+                "--check",
+            ]
+        )
+        assert exit_code == 0
+        output = capsys.readouterr().out
+        assert "Not cached" in output
+        assert harness in output

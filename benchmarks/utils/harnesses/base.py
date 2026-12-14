@@ -89,10 +89,12 @@ class Harness(Protocol):
 
 _FACTORY_PATHS = {
     "claude-code": ("benchmarks.utils.harnesses.claude_code", "ClaudeCodeHarness"),
+    "codex": ("benchmarks.utils.harnesses.codex", "CodexHarness"),
     "deepseek-harness": (
         "benchmarks.utils.harnesses.deepseek_harness",
         "DeepSeekHarness",
     ),
+    "pi": ("benchmarks.utils.harnesses.pi", "PiHarness"),
 }
 
 

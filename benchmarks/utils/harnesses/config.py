@@ -1,9 +1,10 @@
 """Configuration for blackbox agent harnesses.
 
-A "harness" here is an external coding agent CLI (Claude Code or DeepSeek
-Harness) that runs *inside* the task container as a black box. Its model traffic is routed through
-the ``rollout-manager`` proxy, which captures every request/response pair and
-exports the session's trajectory series next to the evaluation outputs.
+A "harness" here is an external coding agent CLI (Claude Code, Codex CLI, Pi or
+DeepSeek Harness) that runs *inside* the task container as a black box. Its
+model traffic is routed through the ``rollout-manager`` proxy, which captures
+every request/response pair and exports the session's trajectory series next to
+the evaluation outputs.
 
 The configuration is a pydantic model so it can be stored in
 ``EvalMetadata.details`` and therefore inherited by the worker processes that
@@ -26,6 +27,14 @@ DEFAULT_HARNESS = "claude-code"
 # with the tests/docs when validating a new Claude Code release.
 DEFAULT_CLAUDE_CODE_VERSION = "2.1.331"
 
+# Pinned OpenAI Codex CLI release (GitHub release tag ``rust-v<version>``). The
+# release ships a statically linked musl binary per architecture.
+DEFAULT_CODEX_VERSION = "0.177.4"
+
+# Pinned Pi release (GitHub release tag ``v<version>``), a Bun-compiled
+# standalone binary.
+DEFAULT_PI_VERSION = "1.10.0"
+
 # Pinned published DeepSeek Harness runtime carrier (PyPI wheel tag). The
 # repository checkout can be ahead of the last published runtime; evaluation
 # consumes the published one for reproducibility.
@@ -33,7 +42,9 @@ DEFAULT_DEEPSEEK_HARNESS_VERSION = "0.2.2rc2"
 
 DEFAULT_HARNESS_VERSIONS = {
     "claude-code": DEFAULT_CLAUDE_CODE_VERSION,
+    "codex": DEFAULT_CODEX_VERSION,
     "deepseek-harness": DEFAULT_DEEPSEEK_HARNESS_VERSION,
+    "pi": DEFAULT_PI_VERSION,
 }
 
 # Claude Code assumes a 1M context window for model IDs it does not recognize.
@@ -60,10 +71,14 @@ DEFAULT_API_TIMEOUT_MS = 1_200_000
 DEFAULT_EXCLUDE_REQUEST_CLASSES = "auxiliary"
 
 # Supported container platforms per harness: Claude Code publishes glibc and musl
-# native binaries; the DeepSeek Harness runtime wheel is manylinux (glibc) only.
+# native binaries; the DeepSeek Harness runtime wheel is manylinux (glibc) only;
+# Codex CLI releases are statically linked musl binaries (they run on glibc and
+# musl images alike); Pi's standalone binary needs glibc >= 2.17.
 HARNESS_PLATFORMS_BY_HARNESS = {
     "claude-code": ("linux-x64", "linux-arm64", "linux-x64-musl", "linux-arm64-musl"),
+    "codex": ("linux-x64", "linux-arm64"),
     "deepseek-harness": ("linux-x64", "linux-arm64"),
+    "pi": ("linux-x64", "linux-arm64"),
 }
 HARNESS_PLATFORMS = tuple(
     dict.fromkeys(
@@ -77,9 +92,21 @@ SUPPORTED_HARNESSES = tuple(DEFAULT_HARNESS_VERSIONS)
 
 # Permission-mode vocabulary accepted by each adapter. Claude Code passes its
 # own mode names through; DeepSeek Harness maps the shared vocabulary onto dsh
-# permission presets (danger-full-access / workspace-write / read-only).
+# permission presets (danger-full-access / workspace-write / read-only); Codex
+# maps it onto its sandbox modes. Pi has no permission system (an empty tuple
+# means every explicit --harness-permission-mode is rejected).
 HARNESS_PERMISSION_MODES = {
     "claude-code": ("auto", "bypassPermissions", "acceptEdits", "default", "plan"),
+    "codex": (
+        "danger-full-access",
+        "workspace-write",
+        "read-only",
+        "bypassPermissions",
+        "acceptEdits",
+        "default",
+        "plan",
+        "auto",
+    ),
     "deepseek-harness": (
         "danger-full-access",
         "workspace-write",
@@ -89,6 +116,7 @@ HARNESS_PERMISSION_MODES = {
         "default",
         "plan",
     ),
+    "pi": (),
 }
 
 # Structural request fields the rollout manager refuses to override: the
@@ -113,8 +141,9 @@ class HarnessConfig(BaseModel):
     version: str = Field(
         default=DEFAULT_CLAUDE_CODE_VERSION,
         description=(
-            "Pinned harness release (Claude Code npm version or the published "
-            "DeepSeek Harness runtime wheel version)"
+            "Pinned harness release (Claude Code npm version, the Codex CLI "
+            "release tag without the 'rust-v' prefix, the Pi npm package version, "
+            "or the published DeepSeek Harness runtime wheel version)"
         ),
     )
     platform: str | None = Field(
@@ -404,7 +433,8 @@ def add_harness_args(parser: ArgumentParser) -> None:
         default=None,
         help=(
             "Pinned harness release (default: the selected harness's pinned "
-            "version, e.g. Claude Code 2.1.331 or DeepSeek Harness 0.2.2rc2)"
+            "version, e.g. Claude Code 2.1.331, Codex CLI 0.177.4, Pi 1.10.0 or "
+            "DeepSeek Harness 0.2.2rc2)"
         ),
     )
     group.add_argument(
@@ -429,8 +459,8 @@ def add_harness_args(parser: ArgumentParser) -> None:
         default=None,
         help=(
             "Optional local file installed as the harness memory file inside the "
-            "task container (CLAUDE.md for claude-code, AGENTS.md for "
-            "deepseek-harness). Off by default."
+            "task container (CLAUDE.md for claude-code, AGENTS.md for codex, pi "
+            "and deepseek-harness). Off by default."
         ),
     )
     group.add_argument(
@@ -515,7 +545,10 @@ def add_harness_args(parser: ArgumentParser) -> None:
     group.add_argument(
         "--harness-bare",
         action="store_true",
-        help="Run the harness in bare mode (skip hooks/skills/MCP discovery)",
+        help=(
+            "Run Claude Code in bare mode (skip hooks/skills/MCP discovery); "
+            "Claude Code only"
+        ),
     )
     group.add_argument(
         "--harness-no-skip-permissions",
@@ -534,8 +567,10 @@ def add_harness_args(parser: ArgumentParser) -> None:
         help=(
             "Harness permission mode. Claude Code: 'auto' runs the auto-mode "
             "classifier (captured as auxiliary); default: bypass permissions. "
-            "DeepSeek Harness: danger-full-access (default), workspace-write or "
-            "read-only"
+            "Codex: 'danger-full-access' (default), 'workspace-write' or "
+            "'read-only', mapped onto Codex sandbox modes. DeepSeek Harness: "
+            "danger-full-access (default), workspace-write or read-only. Pi has "
+            "no permission system and rejects an explicit mode."
         ),
     )
     group.add_argument(
@@ -857,19 +892,32 @@ def validate_harness_args(parser: ArgumentParser, args: Any) -> None:
         args.harness_permission_mode
         and args.harness_permission_mode not in allowed_modes
     ):
+        if allowed_modes:
+            parser.error(
+                f"--harness-permission-mode {args.harness_permission_mode!r} is "
+                f"not supported by {args.harness}; supported: "
+                f"{', '.join(allowed_modes)}"
+            )
         parser.error(
-            f"--harness-permission-mode {args.harness_permission_mode!r} is not "
-            f"supported by {args.harness}; supported: {', '.join(allowed_modes)}"
+            f"--harness-permission-mode is not supported by {args.harness} "
+            "(it has no permission system)"
         )
-    if args.harness == "deepseek-harness":
+    if args.harness in ("codex", "deepseek-harness", "pi"):
         if args.harness_bare:
             parser.error("--harness-bare is Claude Code-specific")
         if args.harness_auto_mode_model:
             parser.error("--harness-auto-mode-model is Claude Code-specific")
         if args.harness_max_turns is not None:
             parser.error(
-                "--harness-max-turns is not supported by deepseek-harness; "
+                f"--harness-max-turns is not supported by {args.harness}; "
                 "bound the run with --conversation-timeout instead"
+            )
+    if args.harness == "codex":
+        if getattr(args, "harness_max_output_tokens", None) is not None:
+            parser.error(
+                "--harness-max-output-tokens is not configurable for codex; use "
+                "--request-param max_tokens=<n> (the proxy forces it onto the "
+                "upstream requests)"
             )
     memory_file = getattr(args, "harness_memory_file", None)
     if memory_file and not os.path.isfile(memory_file):

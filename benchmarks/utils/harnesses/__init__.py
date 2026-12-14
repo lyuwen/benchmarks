@@ -1,10 +1,11 @@
 """Blackbox agent harness inference with backend request capture.
 
-The harness (Claude Code first) runs *inside* the benchmark task container as a
-black box. Its model traffic is routed through the `rollout-manager
-<https://github.com/lyuwen/rollout-manager>`_ proxy, launched once per instance
-next to the Docker daemon, which captures every request/response pair and
-exports the session's trajectory series into the evaluation output directory.
+The harness (Claude Code, Codex CLI, Pi or DeepSeek Harness) runs *inside* the
+benchmark task container as a black box. Its model traffic is routed through the
+`rollout-manager <https://github.com/lyuwen/rollout-manager>`_ proxy, launched
+once per instance next to the Docker daemon, which captures every
+request/response pair and exports the session's trajectory series into the
+evaluation output directory.
 
 Public entry points live in ``benchmarks/<task>/run_infer_harnesses.py``; this
 package holds the task-independent plumbing:
@@ -14,16 +15,20 @@ package holds the task-independent plumbing:
 - :mod:`benchmarks.utils.harnesses.workspace` -- task container via the docker CLI
 - :mod:`benchmarks.utils.harnesses.rollout` -- capture proxy lifecycle + exports
 - :mod:`benchmarks.utils.harnesses.claude_code` -- the Claude Code harness
+- :mod:`benchmarks.utils.harnesses.codex` -- the OpenAI Codex CLI harness
 - :mod:`benchmarks.utils.harnesses.deepseek_harness` -- the DeepSeek Harness adapter
+- :mod:`benchmarks.utils.harnesses.pi` -- the Pi harness
 - :mod:`benchmarks.utils.harnesses.base` -- shared run types and the harness registry
 - :mod:`benchmarks.utils.harnesses.runner` -- per-instance pipeline
 """
 
 from benchmarks.utils.harnesses.config import (
     DEFAULT_CLAUDE_CODE_VERSION,
+    DEFAULT_CODEX_VERSION,
     DEFAULT_COMPACTION_THRESHOLD,
     DEFAULT_CONTEXT_WINDOW,
     DEFAULT_DEEPSEEK_HARNESS_VERSION,
+    DEFAULT_PI_VERSION,
     SUPPORTED_HARNESSES,
     HarnessConfig,
     add_harness_args,
@@ -59,7 +64,9 @@ from benchmarks.utils.harnesses.workspace import (
 
 __all__ = [
     "DEFAULT_CLAUDE_CODE_VERSION",
+    "DEFAULT_CODEX_VERSION",
     "DEFAULT_DEEPSEEK_HARNESS_VERSION",
+    "DEFAULT_PI_VERSION",
     "DEFAULT_COMPACTION_THRESHOLD",
     "DEFAULT_CONTEXT_WINDOW",
     "SUPPORTED_HARNESSES",

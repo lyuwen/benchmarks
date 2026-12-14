@@ -788,6 +788,12 @@ def _responses_input_to_messages(items: Any) -> list[dict[str, Any]]:
         if item_type == "message":
             role = item.get("role") or "user"
             content = flatten_content(item.get("content"))
+            # Chat-Completions backends (and the chat templates behind them)
+            # know the legacy "system" role, not the Responses API's
+            # "developer" role. Codex sends its instructions as developer
+            # messages, so normalize them for the downstream model.
+            if role == "developer":
+                role = "system"
             if role == "assistant":
                 flush()
                 pending = {"role": "assistant", "content": content}

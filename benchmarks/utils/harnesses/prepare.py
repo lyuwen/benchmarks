@@ -10,6 +10,10 @@ Usage::
     # Download the pinned Claude Code release into the default cache
     uv run harness-prepare
 
+    # Download another pinned harness (codex, pi, deepseek-harness)
+    uv run harness-prepare --harness codex
+    uv run harness-prepare --harness pi
+
     # Same, but into a cache shared by all evaluation workers
     uv run harness-prepare --harness-cache-dir /shared/harness-dist
 
@@ -44,18 +48,26 @@ from benchmarks.utils.harnesses.config import (
 )
 from benchmarks.utils.harnesses.distribution import (
     BINARY_NAME,
+    CODEX_BINARY_NAME,
+    CODEX_HARNESS,
+    CODEX_RELEASES,
     DEEPSEEK_HARNESS,
     DSH_RUNTIME_VERSION,
     DSH_RUNTIME_WHEELS,
+    HARNESS_BINARY_NAMES,
     MIN_BINARY_BYTES,
+    PI_HARNESS,
+    PI_RELEASES,
     DistributionError,
     HarnessDistribution,
+    codex_archive_url,
     detect_platform,
     distribution_dir,
     distribution_lock,
     ensure_distribution,
     host_can_run,
     load_cached_distribution,
+    pi_archive_url,
     release_manifest_url,
     seed_deepseek_distribution,
     sha256_file,
@@ -105,13 +117,14 @@ def seed_distribution(
     source = Path(binary).expanduser()
     if not source.is_file():
         raise DistributionError(f"Harness binary not found: {source}")
+    binary_name = HARNESS_BINARY_NAMES.get(config.name, BINARY_NAME)
     size = source.stat().st_size
     if size < MIN_BINARY_BYTES:
         hint = ""
         if source.suffix in {".tgz", ".tar", ".gz", ".xz"}:
             hint = (
-                " This looks like an npm tarball; unpack it and pass the "
-                f"extracted {BINARY_NAME!r} binary instead."
+                " This looks like an archive; unpack it and pass the "
+                f"extracted {binary_name!r} binary instead."
             )
         raise DistributionError(
             f"Harness binary {source} is unexpectedly small ({size} bytes).{hint}"
@@ -134,8 +147,10 @@ def seed_distribution(
         # Keep the cache layout stable regardless of the source file name, and
         # publish the binary atomically so concurrent readers never see a
         # half-copied file on a shared (NFS) cache.
-        destination = directory / BINARY_NAME
-        temporary = directory / (f".{BINARY_NAME}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+        destination = directory / binary_name
+        temporary = directory / (
+            f".{destination.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+        )
         try:
             if source.resolve() != destination.resolve():
                 shutil.copy2(source, temporary)
@@ -321,6 +336,38 @@ def main(argv: list[str] | None = None) -> int:
                 "elsewhere and seed it:\n  harness-prepare --harness "
                 f"deepseek-harness --wheel /path/to/runtime.whl --sha256 "
                 f"<checksum>\nWheel: {source}",
+                file=sys.stderr,
+            )
+        elif config.name == PI_HARNESS:
+            spec = PI_RELEASES.get(config.version)
+            archive = (
+                pi_archive_url(config.version, platform_key)
+                if spec
+                and platform_key is not None
+                and platform_key in spec["platforms"]
+                else f"Pi {config.version}"
+            )
+            print(
+                "If this host has no network access, download and extract the "
+                "release tarball elsewhere and seed the binary:\n  harness-prepare "
+                f"--harness pi --binary /path/to/pi --sha256 <checksum>\n"
+                f"Release archive: {archive}",
+                file=sys.stderr,
+            )
+        elif config.name == CODEX_HARNESS:
+            spec = CODEX_RELEASES.get(config.version)
+            archive = (
+                codex_archive_url(config.version, platform_key)
+                if spec
+                and platform_key is not None
+                and platform_key in spec["platforms"]
+                else f"Codex CLI {config.version}"
+            )
+            print(
+                "If this host has no network access, download and extract the "
+                "release tarball elsewhere and seed the binary:\n  harness-prepare "
+                f"--harness codex --binary /path/to/{CODEX_BINARY_NAME} "
+                f"--sha256 <checksum>\nRelease archive: {archive}",
                 file=sys.stderr,
             )
         else:

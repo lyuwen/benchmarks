@@ -378,6 +378,24 @@ def test_responses_input_to_chat_groups_function_calls():
     assert request["tools"][0]["function"]["name"] == "bash"
 
 
+def test_responses_developer_messages_normalize_to_system():
+    body = {
+        "model": "gpt-like",
+        "instructions": "harness instructions",
+        "input": [
+            {"type": "message", "role": "developer", "content": "be terse"},
+            {"type": "message", "role": "user", "content": "hi"},
+        ],
+    }
+    request = responses_to_chat_request(body)
+    assert [message["role"] for message in request["messages"]] == [
+        "system",
+        "system",
+        "user",
+    ]
+    assert request["messages"][1] == {"role": "system", "content": "be terse"}
+
+
 def test_responses_previous_messages_are_prepended():
     reply = parse_chat_reply(chat_reply(content="", tool_calls=[tool_call()], finish="tool_calls"))
     request = responses_to_chat_request(

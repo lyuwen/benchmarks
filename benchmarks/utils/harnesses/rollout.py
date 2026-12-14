@@ -945,6 +945,102 @@ def parse_dsh_json_result(
     return final if final is not None else error
 
 
+def _iter_json_events(log_path: str | os.PathLike[str]) -> Iterator[dict[str, Any]]:
+    """Yield dict events from a newline-delimited JSON harness log."""
+    path = Path(log_path)
+    if not path.is_file():
+        return
+    try:
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                line = line.strip()
+                if not line.startswith("{"):
+                    continue
+                try:
+                    event = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(event, dict):
+                    yield event
+    except OSError:  # pragma: no cover - defensive
+        return
+
+
+def parse_codex_json_result(
+    log_path: str | os.PathLike[str],
+) -> dict[str, Any] | None:
+    """Read the terminal turn event from a ``codex exec --json`` log.
+
+    A completed run ends with a ``turn.completed`` event (carrying usage), and
+    the final assistant message is the last ``item.completed`` item of type
+    ``agent_message``. A failed turn emits ``error``/``turn.failed`` events
+    instead, which are returned when no turn completed so history dumps keep the
+    failure.
+    """
+    terminal: dict[str, Any] | None = None
+    error: dict[str, Any] | None = None
+    last_message: str | None = None
+    for event in _iter_json_events(log_path):
+        event_type = event.get("type")
+        if event_type == "item.completed":
+            item = event.get("item")
+            if (
+                isinstance(item, dict)
+                and item.get("type") == "agent_message"
+                and isinstance(item.get("text"), str)
+            ):
+                last_message = str(item["text"])
+        elif event_type == "turn.completed":
+            terminal = event
+        elif event_type in ("turn.failed", "error"):
+            error = event
+    if terminal is None:
+        return error
+    result = dict(terminal)
+    if last_message is not None:
+        result["text"] = last_message
+    return result
+
+
+def parse_pi_json_result(
+    log_path: str | os.PathLike[str],
+) -> dict[str, Any] | None:
+    """Read the terminal event from a ``pi --mode json`` log.
+
+    Pi ends a run with ``agent_settled`` (``aborted`` reports an interrupted
+    run); an earlier ``agent_end`` closes the low-level agent run. A failed
+    model call is reported inside ``turn_end.message.stopReason == "error"`` and
+    still settles, so the last turn's stop reason and error are folded into the
+    returned event.
+    """
+    settled: dict[str, Any] | None = None
+    agent_end: dict[str, Any] | None = None
+    stop_reason: Any = None
+    error_message: Any = None
+    for event in _iter_json_events(log_path):
+        event_type = event.get("type")
+        if event_type == "turn_end":
+            message = event.get("message")
+            if isinstance(message, dict):
+                if message.get("stopReason") is not None:
+                    stop_reason = message.get("stopReason")
+                if message.get("errorMessage"):
+                    error_message = message.get("errorMessage")
+        elif event_type == "agent_end":
+            agent_end = event
+        elif event_type == "agent_settled":
+            settled = event
+    terminal = settled if settled is not None else agent_end
+    if terminal is None:
+        return None
+    result = dict(terminal)
+    if stop_reason is not None:
+        result["stop_reason"] = stop_reason
+    if error_message is not None:
+        result["error_message"] = error_message
+    return result
+
+
 def parse_stream_json_result(log_path: str | os.PathLike[str]) -> dict[str, Any] | None:
     """Read the final ``result`` event from a ``claude -p --output-format stream-json`` log."""
     path = Path(log_path)

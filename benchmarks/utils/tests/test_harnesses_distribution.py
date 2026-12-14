@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import tarfile
 import threading
 import time
 from pathlib import Path
@@ -514,3 +515,158 @@ def test_build_distribution_bind_volumes_for_directory_payload(tmp_path) -> None
     ]
     copy_config = SimpleNamespace(dist_mode="copy", install_dir="/opt/harness")
     assert distribution.build_distribution_bind_volumes(copy_config, payload) == []
+
+
+# ---------------------------------------------------------------------------
+# Codex CLI / Pi release bundles
+# ---------------------------------------------------------------------------
+
+
+def tar_gz_bytes(members: dict[str, bytes]) -> bytes:
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+        for name, data in members.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            info.mode = 0o755
+            archive.addfile(info, io.BytesIO(data))
+    return buffer.getvalue()
+
+
+def release_config(
+    tmp_path: Path, harness: str, version: str, platform: str = "linux-arm64"
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        name=harness,
+        version=version,
+        platform=platform,
+        expanded_cache_dir=str(tmp_path / "cache"),
+    )
+
+
+def test_ensure_codex_distribution_downloads_and_extracts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    archive = tar_gz_bytes({"codex-aarch64-unknown-linux-musl": BLOB})
+    monkeypatch.setitem(
+        distribution.CODEX_RELEASES,
+        "9.9.9",
+        {
+            "tag": "rust-v9.9.9",
+            "platforms": {
+                "linux-arm64": {
+                    "filename": "codex-aarch64-unknown-linux-musl.tar.gz",
+                    "member": "codex-aarch64-unknown-linux-musl",
+                    "sha256": hashlib.sha256(archive).hexdigest(),
+                    "size": len(archive),
+                }
+            },
+        },
+    )
+    config = release_config(tmp_path, "codex", "9.9.9")
+    requested: list[str] = []
+
+    def fake_download(url: str, destination: Path) -> None:
+        requested.append(url)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(archive)
+
+    result = ensure_distribution(config, download_file=fake_download)
+    assert result.binary_path.name == "codex"
+    assert result.binary_path.read_bytes() == BLOB
+    assert result.files == ("codex",)
+    assert requested == [
+        "https://github.com/openai/codex/releases/download/rust-v9.9.9/"
+        "codex-aarch64-unknown-linux-musl.tar.gz"
+    ]
+    manifest = json.loads((result.directory / "manifest.json").read_text())
+    assert manifest["harness"] == "codex"
+    assert manifest["version"] == "9.9.9"
+
+    # Cached builds never touch the network again.
+    cached = ensure_distribution(
+        config,
+        download_file=lambda url, destination: (_ for _ in ()).throw(
+            AssertionError(f"unexpected download {url}")
+        ),
+    )
+    assert cached.binary_path == result.binary_path
+
+
+def test_ensure_codex_distribution_rejects_unpinned_version(tmp_path: Path) -> None:
+    config = release_config(tmp_path, "codex", "0.0.0")
+    with pytest.raises(DistributionError, match="No pinned Codex CLI release"):
+        ensure_distribution(config, download_file=lambda url, destination: None)
+
+
+def test_ensure_pi_distribution_downloads_and_extracts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    archive = tar_gz_bytes({"pi/pi": BLOB})
+    monkeypatch.setitem(
+        distribution.PI_RELEASES,
+        "9.9.9",
+        {
+            "tag": "v9.9.9",
+            "platforms": {
+                "linux-arm64": {
+                    "filename": "pi-linux-arm64.tar.gz",
+                    "member": "pi",
+                    "sha256": hashlib.sha256(archive).hexdigest(),
+                    "size": len(archive),
+                }
+            },
+        },
+    )
+    config = release_config(tmp_path, "pi", "9.9.9")
+    requested: list[str] = []
+
+    def fake_download(url: str, destination: Path) -> None:
+        requested.append(url)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(archive)
+
+    result = ensure_distribution(config, download_file=fake_download)
+    assert result.binary_path.name == "pi"
+    assert result.binary_path.read_bytes() == BLOB
+    assert requested == [
+        "https://github.com/earendil-works/pi/releases/download/v9.9.9/"
+        "pi-linux-arm64.tar.gz"
+    ]
+    manifest = json.loads((result.directory / "manifest.json").read_text())
+    assert manifest["harness"] == "pi"
+
+
+def test_ensure_pi_distribution_rejects_unpinned_version(tmp_path: Path) -> None:
+    config = release_config(tmp_path, "pi", "0.0.0")
+    with pytest.raises(DistributionError, match="No pinned Pi release"):
+        ensure_distribution(config, download_file=lambda url, destination: None)
+
+
+def test_release_archive_checksum_mismatch_is_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    archive = tar_gz_bytes({"pi": BLOB})
+    monkeypatch.setitem(
+        distribution.PI_RELEASES,
+        "9.9.9",
+        {
+            "tag": "v9.9.9",
+            "platforms": {
+                "linux-arm64": {
+                    "filename": "pi-linux-arm64.tar.gz",
+                    "member": "pi",
+                    "sha256": "0" * 64,
+                    "size": len(archive),
+                }
+            },
+        },
+    )
+    config = release_config(tmp_path, "pi", "9.9.9")
+
+    def fake_download(url: str, destination: Path) -> None:
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(archive)
+
+    with pytest.raises(DistributionError, match="checksum"):
+        ensure_distribution(config, download_file=fake_download)

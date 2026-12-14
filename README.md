@@ -119,12 +119,12 @@ After setting up the environment and configuring your LLM, see the individual be
 - **[OpenAgentSafety](benchmarks/openagentsafety/)**: AI agent safety evaluation in workplace scenarios with NPC interactions
 - **[Harbor](benchmarks/harbor/)**: Harbor-format tasks run with the customized agent harness (`uv run harbor-infer .llm_config/model.json --tasks-path <tasks>`)
 
-### Blackbox harness runs (Claude Code + trajectory capture)
+### Blackbox harness runs (Claude Code, Codex, Pi + trajectory capture)
 
 In addition to the OpenHands agent runs, SWE-bench and SWE-rebench-V2 have
 `run_infer_harnesses.py` entry points that run an external agent CLI (Claude
-Code or DeepSeek Harness, via `--harness`) **inside the task container** and
-capture its model traffic through the
+Code, Codex CLI, Pi or DeepSeek Harness, selected with `--harness`) **inside the
+task container** and capture its model traffic through the
 [rollout-manager](https://github.com/lyuwen/rollout-manager) proxy. Each
 instance produces a trajectory export (main conversation, compactions,
 sub-agents) next to the evaluation outputs, and the collected patch is judged
@@ -132,9 +132,14 @@ exactly like a normal run.
 
 ```bash
 uv run swebench-infer-harnesses .llm_config/model.json --harness claude-code --judge swebench
+uv run swebench-infer-harnesses .llm_config/model.json --harness codex --judge swebench
+uv run swebench-infer-harnesses .llm_config/model.json --harness pi --judge swebench
 uv run swebench-infer-harnesses .llm_config/model.json --harness deepseek-harness --judge swebench
 uv run swerebenchv2-infer-harnesses .llm_config/model.json --harness claude-code --judge swerebenchv2
 ```
+
+See [docs/harnesses.md](docs/harnesses.md) for the full harness/protocol,
+distribution and configuration reference.
 
 Pre-download the pinned harness distribution ahead of a run with
 `uv run harness-prepare` (or seed it offline from an existing binary with

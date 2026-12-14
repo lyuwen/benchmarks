@@ -10,12 +10,20 @@ per platform both on npm and on ``downloads.claude.ai``): its distribution is a
 single binary plus a manifest, no Node.js runtime is needed inside the
 container.
 
+Codex CLI publishes a statically linked (musl) native binary per architecture in
+its GitHub releases, so its distribution is also a single binary with no Node.js
+runtime requirement; the same payload runs on glibc and musl task images.
+
 DeepSeek Harness publishes a single native executable in the
 ``deepseek-harness-runtime-bin`` PyPI wheel (the Python SDK runtime carrier,
 built as a Node single-executable application). Its distribution is that wheel
 unpacked into the cache directory: the executable, the ``-rg`` ripgrep sidecar
 and the target ``downloads.json`` resource metadata. The whole payload is copied
 (or bind-mounted) into the container.
+
+Pi (``@earendil-works/pi-coding-agent``) publishes a Bun-compiled standalone
+binary per platform in its GitHub releases, so its distribution is also a single
+binary with no Node.js runtime; the binary needs glibc >= 2.17.
 
 The build is intentionally offline-friendly: once a distribution is cached the
 pipeline never touches the network again. Tests inject ``fetch_json`` /
@@ -33,6 +41,7 @@ import os
 import platform as platform_module
 import shutil
 import subprocess
+import tarfile
 import time
 import urllib.request
 import uuid
@@ -54,7 +63,58 @@ logger = logging.getLogger(__name__)
 RELEASE_BASE_URL = "https://downloads.claude.ai/claude-code-releases"
 
 CLAUDE_CODE_HARNESS = "claude-code"
+CODEX_HARNESS = "codex"
 DEEPSEEK_HARNESS = "deepseek-harness"
+PI_HARNESS = "pi"
+
+# Codex CLI releases: one statically linked (musl) native binary per
+# architecture, packaged as a single-member tar.gz on GitHub releases.
+CODEX_RELEASE_BASE_URL = "https://github.com/openai/codex/releases/download"
+CODEX_BINARY_NAME = "codex"
+CODEX_RELEASES: dict[str, dict[str, Any]] = {
+    "0.177.4": {
+        "tag": "rust-v0.177.4",
+        "platforms": {
+            "linux-x64": {
+                "filename": "codex-x86_64-unknown-linux-musl.tar.gz",
+                "member": "codex-x86_64-unknown-linux-musl",
+                "sha256": "ce7f935d57c42f85e579062da33705e99bd1f88dd174d2abd866db077e63d22c",
+                "size": 120137798,
+            },
+            "linux-arm64": {
+                "filename": "codex-aarch64-unknown-linux-musl.tar.gz",
+                "member": "codex-aarch64-unknown-linux-musl",
+                "sha256": "191243322a421a9d6004051abae7258438566b726ac748d91a10c6aaf01bfeff",
+                "size": 121832776,
+            },
+        },
+    },
+}
+
+# Pi publishes a Bun-compiled standalone binary per platform in its GitHub
+# releases (single ELF, glibc >= 2.17, no Node.js required). There are no musl
+# assets, so Alpine-style task images are unsupported.
+PI_RELEASE_BASE_URL = "https://github.com/earendil-works/pi/releases/download"
+PI_BINARY_NAME = "pi"
+PI_RELEASES: dict[str, dict[str, Any]] = {
+    "1.10.0": {
+        "tag": "v1.10.0",
+        "platforms": {
+            "linux-x64": {
+                "filename": "pi-linux-x64.tar.gz",
+                "member": "pi",
+                "sha256": "9d3ab63c88f9974b74526b206592f50b2ef6e5858a5016d174a0234b28a6bd82",
+                "size": 59061180,
+            },
+            "linux-arm64": {
+                "filename": "pi-linux-arm64.tar.gz",
+                "member": "pi",
+                "sha256": "8a481b3a167f8442813e2263b1f6025a99480ac39b1d02f841b4627a8b2aaaba",
+                "size": 58927410,
+            },
+        },
+    },
+}
 
 # Pinned published runtime used by the DeepSeek Harness bundle. The repository
 # checkout may be ahead of the last release; the evaluator consumes published
@@ -89,11 +149,18 @@ DSH_RUNTIME_WHEELS: dict[str, dict[str, Any]] = {
 DSH_WHEEL_RUNTIME_PREFIX = "deepseek_harness_runtime/runtime/"
 
 # Harnesses whose portable distribution is a directory payload rather than a
-# single binary (the manifest lists every payload file relative to the cache
+# single binary (the manifest lists every payload entry relative to the cache
 # directory).
 DIRECTORY_PAYLOAD_HARNESSES = frozenset({DEEPSEEK_HARNESS})
 MANIFEST_FILENAME = "manifest.json"
 BINARY_NAME = "claude"
+# Name of the payload file that acts as the harness's executable. The generic
+# seed path keeps the Claude Code default unless a harness is listed here.
+HARNESS_BINARY_NAMES = {
+    CLAUDE_CODE_HARNESS: BINARY_NAME,
+    CODEX_HARNESS: CODEX_BINARY_NAME,
+    PI_HARNESS: PI_BINARY_NAME,
+}
 MIN_BINARY_BYTES = 1_000_000
 LOCK_FILENAME = ".distribution.lock"
 LOCK_WAIT_TIMEOUT_SEC = 900.0
@@ -333,7 +400,10 @@ def load_cached_distribution(
         if ".." in Path(relative).parts or Path(relative).is_absolute():
             logger.warning("Ignoring unsafe harness payload path %r", relative)
             return None
-        if not (directory / relative).is_file():
+        payload_path = directory / relative
+        # A payload entry is usually a file, but directory payloads (pi's
+        # package tree) list a directory entry instead.
+        if not (payload_path.is_file() or payload_path.is_dir()):
             return None
     binary_path = directory / binary_name
     if not binary_path.is_file():
@@ -617,6 +687,248 @@ def _build_claude_code_distribution(
     return distribution
 
 
+def codex_archive_url(version: str, platform_key: str) -> str:
+    """Download URL of a pinned Codex CLI release tarball."""
+    spec = _codex_release_spec(version)
+    platform_spec = spec["platforms"].get(platform_key)
+    if platform_spec is None:
+        raise DistributionError(
+            f"Codex CLI {version} publishes no binary for platform "
+            f"{platform_key!r}. Supported: {', '.join(sorted(spec['platforms']))}"
+        )
+    return f"{CODEX_RELEASE_BASE_URL}/{spec['tag']}/{platform_spec['filename']}"
+
+
+def _codex_release_spec(version: str) -> dict[str, Any]:
+    spec = CODEX_RELEASES.get(version)
+    if spec is None:
+        raise DistributionError(
+            f"No pinned Codex CLI release for version {version!r} (pinned: "
+            f"{', '.join(sorted(CODEX_RELEASES))}). Pass --binary to "
+            "harness-prepare to seed another build."
+        )
+    return spec
+
+
+def _download_verified(
+    url: str,
+    destination: Path,
+    *,
+    download_file: Download,
+    sha256: str,
+    size: int,
+    what: str,
+) -> Path:
+    """Download ``url`` to ``destination`` and verify its pinned size/checksum."""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    download_file(url, destination)
+    actual_size = destination.stat().st_size
+    if size and actual_size != size:
+        destination.unlink(missing_ok=True)
+        raise DistributionError(
+            f"Downloaded {what} has {actual_size} bytes, expected {size}; the "
+            "download was truncated"
+        )
+    actual_sha256 = sha256_file(destination)
+    if sha256 and actual_sha256 != sha256:
+        destination.unlink(missing_ok=True)
+        raise DistributionError(
+            f"Downloaded {what} failed checksum verification: "
+            f"{actual_sha256} != {sha256}"
+        )
+    return destination
+
+
+def _copy_tar_member(
+    archive: tarfile.TarFile,
+    member: tarfile.TarInfo,
+    destination: Path,
+    *,
+    mode: int,
+) -> None:
+    """Copy one regular archive member to ``destination`` atomically."""
+    if Path(member.name).is_absolute() or ".." in Path(member.name).parts:
+        raise DistributionError(f"Refusing unsafe archive member {member.name!r}")
+    source = archive.extractfile(member)
+    if source is None:
+        raise DistributionError(f"Cannot read archive member {member.name!r}")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    temporary = _temporary_path(destination, "part")
+    try:
+        with source, open(temporary, "wb") as output:
+            shutil.copyfileobj(source, output)
+        temporary.chmod(mode)
+        os.replace(temporary, destination)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+
+
+def _extract_archive_member(
+    archive_path: Path, member_name: str, destination: Path
+) -> None:
+    """Extract exactly one named regular file from a tar archive."""
+    with tarfile.open(archive_path, "r:*") as archive:
+        matches = [
+            member
+            for member in archive.getmembers()
+            if member.isfile() and Path(member.name).name == member_name
+        ]
+        if len(matches) != 1:
+            raise DistributionError(
+                f"{archive_path.name} does not contain exactly one {member_name!r} "
+                f"file (found {[member.name for member in matches]})"
+            )
+        _copy_tar_member(archive, matches[0], destination, mode=0o755)
+
+
+def pi_archive_url(version: str, platform_key: str) -> str:
+    """Download URL of a pinned Pi release tarball."""
+    spec = _pi_release_spec(version)
+    platform_spec = spec["platforms"].get(platform_key)
+    if platform_spec is None:
+        raise DistributionError(
+            f"Pi {version} publishes no binary for platform {platform_key!r}. "
+            f"Supported: {', '.join(sorted(spec['platforms']))}"
+        )
+    return f"{PI_RELEASE_BASE_URL}/{spec['tag']}/{platform_spec['filename']}"
+
+
+def _pi_release_spec(version: str) -> dict[str, Any]:
+    spec = PI_RELEASES.get(version)
+    if spec is None:
+        raise DistributionError(
+            f"No pinned Pi release for version {version!r} (pinned: "
+            f"{', '.join(sorted(PI_RELEASES))}). Pass --binary to harness-prepare "
+            "to seed another build."
+        )
+    return spec
+
+
+def _build_single_binary_release(
+    directory: Path,
+    *,
+    harness: str,
+    version: str,
+    platform_key: str,
+    platform_spec: dict[str, Any],
+    archive_url: str,
+    binary_name: str,
+    display_name: str,
+    download_file: Download,
+) -> HarnessDistribution:
+    """Download a pinned release tarball and cache its single native binary.
+
+    Codex CLI and Pi publish one self-contained native binary per architecture
+    as a release tarball; this is the shared build path for both.
+    """
+    directory.mkdir(parents=True, exist_ok=True)
+    archive_path = directory / str(platform_spec["filename"])
+    logger.info(
+        "Downloading %s %s for %s (%.1f MiB)",
+        display_name,
+        version,
+        platform_key,
+        int(platform_spec["size"]) / (1024 * 1024),
+    )
+    _download_verified(
+        archive_url,
+        archive_path,
+        download_file=download_file,
+        sha256=str(platform_spec["sha256"]),
+        size=int(platform_spec["size"]),
+        what=f"{display_name} release archive",
+    )
+    binary_path = directory / binary_name
+    try:
+        _extract_archive_member(archive_path, str(platform_spec["member"]), binary_path)
+    finally:
+        archive_path.unlink(missing_ok=True)
+    size = binary_path.stat().st_size
+    if size < MIN_BINARY_BYTES:
+        raise DistributionError(
+            f"{display_name} binary {binary_path} is unexpectedly small ({size} bytes)"
+        )
+    if host_can_run(platform_key):
+        verify_binary(binary_path)
+    distribution = HarnessDistribution(
+        harness=harness,
+        version=version,
+        platform=platform_key,
+        directory=directory,
+        binary_path=binary_path,
+        sha256=sha256_file(binary_path),
+        size_bytes=size,
+        files=(binary_path.name,),
+    )
+    write_manifest(directory, {**distribution.manifest(), "created_at": time.time()})
+    logger.info(
+        "Cached %s %s (%s, %.1f MiB) at %s",
+        display_name,
+        version,
+        platform_key,
+        size / (1024 * 1024),
+        directory,
+    )
+    return distribution
+
+
+def _build_codex_distribution(
+    directory: Path,
+    *,
+    version: str,
+    platform_key: str,
+    download_file: Download,
+) -> HarnessDistribution:
+    """Download, verify and cache the pinned Codex CLI release binary."""
+    spec = _codex_release_spec(version)
+    platform_spec = spec["platforms"].get(platform_key)
+    if platform_spec is None:
+        raise DistributionError(
+            f"Codex CLI {version} publishes no binary for platform "
+            f"{platform_key!r}. Supported: {', '.join(sorted(spec['platforms']))}"
+        )
+    return _build_single_binary_release(
+        directory,
+        harness=CODEX_HARNESS,
+        version=version,
+        platform_key=platform_key,
+        platform_spec=platform_spec,
+        archive_url=codex_archive_url(version, platform_key),
+        binary_name=CODEX_BINARY_NAME,
+        display_name="Codex CLI",
+        download_file=download_file,
+    )
+
+
+def _build_pi_distribution(
+    directory: Path,
+    *,
+    version: str,
+    platform_key: str,
+    download_file: Download,
+) -> HarnessDistribution:
+    """Download, verify and cache the pinned Pi standalone release binary."""
+    spec = _pi_release_spec(version)
+    platform_spec = spec["platforms"].get(platform_key)
+    if platform_spec is None:
+        raise DistributionError(
+            f"Pi {version} publishes no binary for platform {platform_key!r}. "
+            f"Supported: {', '.join(sorted(spec['platforms']))}"
+        )
+    return _build_single_binary_release(
+        directory,
+        harness=PI_HARNESS,
+        version=version,
+        platform_key=platform_key,
+        platform_spec=platform_spec,
+        archive_url=pi_archive_url(version, platform_key),
+        binary_name=PI_BINARY_NAME,
+        display_name="Pi",
+        download_file=download_file,
+    )
+
+
 def payload_paths(distribution: HarnessDistribution) -> list[Path]:
     """Absolute cache paths of every payload file in ``distribution``."""
     return [
@@ -821,7 +1133,12 @@ def ensure_distribution(
         )
         return cached
 
-    if harness not in (CLAUDE_CODE_HARNESS, DEEPSEEK_HARNESS):
+    if harness not in (
+        CLAUDE_CODE_HARNESS,
+        CODEX_HARNESS,
+        DEEPSEEK_HARNESS,
+        PI_HARNESS,
+    ):
         raise DistributionError(f"Unsupported harness distribution: {harness!r}")
 
     with distribution_lock(directory):
@@ -840,6 +1157,20 @@ def ensure_distribution(
             return cached
         if harness == DEEPSEEK_HARNESS:
             return _ensure_deepseek_harness_distribution(
+                directory,
+                version=version,
+                platform_key=platform_key,
+                download_file=download_file,
+            )
+        if harness == CODEX_HARNESS:
+            return _build_codex_distribution(
+                directory,
+                version=version,
+                platform_key=platform_key,
+                download_file=download_file,
+            )
+        if harness == PI_HARNESS:
+            return _build_pi_distribution(
                 directory,
                 version=version,
                 platform_key=platform_key,

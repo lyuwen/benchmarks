@@ -23,6 +23,11 @@ being fetched from GitHub at `uv sync` time.
   (`summary`: method/url/body shape/header names; `full`: redacted headers plus
   the JSON body, truncated to the configured character limit). Credential
   headers are always redacted.
+- Responses API → Chat-Completions conversion normalizes the Responses
+  `developer` message role to the legacy Chat-Completions `system` role. Codex
+  sends its instructions as `developer` messages, and most open-model chat
+  templates only accept `system`. Chat-Completions passthrough traffic is
+  untouched.
 
 ## Updating / upstreaming
 

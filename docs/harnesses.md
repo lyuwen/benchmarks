@@ -1,4 +1,4 @@
-# Blackbox harness inference (Claude Code, DeepSeek Harness)
+# Blackbox harness inference (Claude Code, Codex, Pi, DeepSeek Harness)
 
 This page documents `run_infer_harnesses.py`, the inference entry points that run
 an **external agent harness as a black box inside the task container** and
@@ -11,15 +11,17 @@ Two task-family entry points exist today:
 | SWE-bench | `swebench-infer-harnesses` | `benchmarks/swebench/run_infer_harnesses.py` |
 | SWE-rebench-V2 | `swerebenchv2-infer-harnesses` | `benchmarks/swerebenchv2/run_infer_harnesses.py` |
 
-Two harnesses are supported, selected with `--harness`:
+Four harnesses are supported, selected with `--harness`:
 
 | Harness | `--harness` | Model protocol | Portable distribution |
 | --- | --- | --- | --- |
 | Claude Code | `claude-code` (default) | Anthropic Messages (proxy converts to OpenAI Chat-Completions) | single native binary |
+| Codex CLI | `codex` | OpenAI Responses (proxy converts to OpenAI Chat-Completions) | single static (musl) native binary |
+| Pi | `pi` | OpenAI Chat-Completions directly | single native binary (Bun-compiled release) |
 | DeepSeek Harness (`dsh`) | `deepseek-harness` | OpenAI Chat-Completions directly | published Python-SDK runtime wheel, unpacked (native executable + `-rg` sidecar) |
 
-The architecture is deliberately harness-agnostic so other CLIs (Codex, Gemini
-CLI, ...) can be added behind the same runner; see
+The architecture is deliberately harness-agnostic so other CLIs (Gemini CLI,
+Cursor CLI, ...) can be added behind the same runner; see
 [Adding another harness](#adding-another-harness).
 
 ## Why a rollout manager
@@ -46,8 +48,10 @@ task container                          host
 The proxy is [`lyuwen/rollout-manager`](https://github.com/lyuwen/rollout-manager),
 pinned as a project dependency. Per instance it:
 
-- forwards the harness's **Anthropic Messages** traffic to the benchmark's
-  OpenAI-compatible backend;
+- accepts the harness's native wire protocol — Anthropic Messages (Claude
+  Code), OpenAI Responses (Codex), or OpenAI Chat-Completions (Pi, DeepSeek
+  Harness) — and forwards OpenAI Chat-Completions to the benchmark backend,
+  converting the Anthropic/Responses payloads in both directions;
 - records every request/response pair;
 - routes requests into a prefix tree and exports the session's **trajectory
   series** (main conversation, context compactions, sub-agents, forks) as one
@@ -55,9 +59,9 @@ pinned as a project dependency. Per instance it:
 - labels compaction/auxiliary requests from Claude Code's explicit
   `x-claude-code-*` gateway hint headers (enabled via
   `CLAUDE_CODE_GATEWAY_HINT_HEADERS=1`, set by the harness adapter). DeepSeek
-  Harness does not send those hints, so its requests are recorded as ordinary
-  main-conversation turns (its session-title call is disabled instead of being
-  captured as auxiliary traffic).
+  Harness, Pi and Codex do not send those hints, so their requests are recorded
+  as ordinary main-conversation turns (auxiliary model calls are disabled where
+  the harness allows it instead of being captured as auxiliary traffic).
 
 The harness never sees credentials: the container gets a dummy token, and the
 proxy uses the real upstream key from the LLM config.
@@ -70,8 +74,10 @@ proxy uses the real upstream key from the LLM config.
   **tool calling**. The LLM config is the same JSON used by the other
   benchmarks (`.llm_config/*.json`).
 - One-time download/disk for the pinned harness distribution, cached under
-  `~/.cache/openhands-benchmarks/harness-dist`: ~380 MiB for Claude Code, ~180 MiB
-  for the unpacked DeepSeek Harness runtime (download is a ~95 MiB wheel).
+  `~/.cache/openhands-benchmarks/harness-dist`: ~380 MiB for Claude Code (a
+  ~380 MiB release download), ~290 MiB for Codex CLI (a ~120 MiB release
+  tarball), ~125 MiB for Pi (a ~59 MiB release tarball), and ~180 MiB for the
+  unpacked DeepSeek Harness runtime (download is a ~95 MiB wheel).
 
 ### Preparing the harness distribution in advance
 
@@ -81,9 +87,11 @@ ahead of time (login node, image build, shared cache) use the dedicated command:
 
 ```bash
 uv run harness-prepare                                # Claude Code (pinned release)
+uv run harness-prepare --harness codex                # Codex CLI (pinned GitHub release)
+uv run harness-prepare --harness pi                   # Pi (pinned GitHub release)
 uv run harness-prepare --harness deepseek-harness     # DeepSeek Harness (pinned PyPI wheel)
 uv run harness-prepare --harness-cache-dir /shared/harness-dist
-uv run harness-prepare --check --harness deepseek-harness   # cached? (no network)
+uv run harness-prepare --check --harness pi           # cached? (no network)
 ```
 
 Offline / air-gapped hosts can seed either harness from artifacts downloaded
@@ -92,6 +100,10 @@ elsewhere:
 ```bash
 # Claude Code: the native binary
 uv run harness-prepare --binary /path/to/claude --sha256 <checksum>
+# Codex CLI: the extracted native binary
+uv run harness-prepare --harness codex --binary /path/to/codex --sha256 <checksum>
+# Pi: the extracted native binary
+uv run harness-prepare --harness pi --binary /path/to/pi --sha256 <checksum>
 # DeepSeek Harness: the published runtime wheel, an extracted runtime dir, or the exe
 uv run harness-prepare --harness deepseek-harness --wheel runtime.whl --sha256 <checksum>
 uv run harness-prepare --harness deepseek-harness --binary /path/to/runtime/
@@ -102,6 +114,12 @@ Resulting cache layout:
 ```text
 <cache>/claude-code/<version>/<platform>/{claude, manifest.json}
 # e.g. ~/.cache/openhands-benchmarks/harness-dist/claude-code/2.1.331/linux-x64/
+
+<cache>/codex/<version>/<platform>/{codex, manifest.json}
+# e.g. ~/.cache/openhands-benchmarks/harness-dist/codex/0.177.4/linux-x64/
+
+<cache>/pi/<version>/<platform>/{pi, manifest.json}
+# e.g. ~/.cache/openhands-benchmarks/harness-dist/pi/1.10.0/linux-x64/
 
 <cache>/deepseek-harness/<version>/<platform>/
   deepseek-harness-sdk-runtime-linux-x64        # native executable
@@ -191,6 +209,25 @@ uv run swebench-infer-harnesses .llm_config/model.json \
   --judge swebench
 ```
 
+Codex CLI (needs `harness-prepare --harness codex` first, or a seeded cache;
+the proxy converts its Responses traffic to Chat-Completions):
+
+```bash
+uv run swebench-infer-harnesses .llm_config/model.json \
+  --dataset princeton-nlp/SWE-bench_Verified --split test \
+  --harness codex \
+  --judge swebench
+```
+
+Pi (needs `harness-prepare --harness pi` first, or a seeded cache):
+
+```bash
+uv run swebench-infer-harnesses .llm_config/model.json \
+  --dataset princeton-nlp/SWE-bench_Verified --split test \
+  --harness pi \
+  --judge swebench
+```
+
 DeepSeek Harness (needs `harness-prepare --harness deepseek-harness` first, or a
 seeded cache):
 
@@ -224,22 +261,22 @@ container and the proxy runs next to the local Docker daemon.
 | Flag | Default | Meaning |
 | --- | --- | --- |
 | `--harness` | `claude-code` | Harness implementation |
-| `--harness-version` | per harness | Pinned release (`2.1.331` Claude Code, `0.2.2rc2` DeepSeek Harness runtime) |
-| `--harness-platform` | host auto-detect | Claude Code: `linux-x64`, `linux-arm64`, `linux-x64-musl`, `linux-arm64-musl`; DeepSeek Harness: `linux-x64`, `linux-arm64` (glibc) |
+| `--harness-version` | per harness | Pinned release (`2.1.331` Claude Code, `0.177.4` Codex CLI, `1.10.0` Pi, `0.2.2rc2` DeepSeek Harness runtime) |
+| `--harness-platform` | host auto-detect | Claude Code: `linux-x64`, `linux-arm64`, `linux-x64-musl`, `linux-arm64-musl`; Codex CLI, Pi and DeepSeek Harness: `linux-x64`, `linux-arm64` (glibc; Codex binaries are static musl) |
 | `--harness-cache-dir` | `~/.cache/openhands-benchmarks/harness-dist` | Host cache for the portable distribution |
 | `--harness-install-dir` | `/opt/harness` | Where the distribution payload is exposed inside the task container |
 | `--harness-dist-mode` | `copy` | `copy` (`docker cp` the payload) or `mount` (bind-mount the cache; faster for large local runs) |
 | `--harness-context-window` | `200000` | Real context window of the served model, reported to the harness (`0`: harness default) |
 | `--harness-compaction-threshold` | `80` | Compact at this percentage of the auto-compact window (`0`: harness default) |
-| `--harness-max-output-tokens` | unset | Per-response output-token cap |
-| `--harness-max-turns` | `--max-iterations` | Agentic-turn cap (Claude Code only; DeepSeek Harness has no turn cap — rejected there) |
-| `--harness-bash-timeout-ms` | `600000` | Default/max harness shell-command timeout |
+| `--harness-max-output-tokens` | unset | Per-response output-token cap (honored by Claude Code, Pi and DeepSeek Harness; Codex has no such config — rejected there, use `--request-param max_tokens=...`) |
+| `--harness-max-turns` | `--max-iterations` | Agentic-turn cap (Claude Code only; Codex, Pi and DeepSeek Harness have no turn cap — rejected there) |
+| `--harness-bash-timeout-ms` | `600000` | Default/max harness shell-command timeout (Claude Code only; the other harnesses have no global knob) |
 | `--harness-api-timeout-ms` | `1200000` | Per-model-request timeout |
 | `--harness-bare` | off | Run Claude Code with `--bare` (no hooks/CLAUDE.md/skills/MCP discovery); Claude Code only |
-| `--harness-no-skip-permissions` | off | Do not use bypass-permissions mode (DeepSeek Harness then defaults to `workspace-write`) |
-| `--harness-permission-mode` | unset | Claude Code: `auto`, `bypassPermissions`, `acceptEdits`, `default`, `plan`. DeepSeek Harness: `danger-full-access`, `workspace-write`, `read-only` (plus the Claude names, mapped) |
-| `--harness-include-auxiliary` | off | Train auxiliary requests (auto-mode classifier, titles) instead of masking them (`--exclude-request-classes ''`); DeepSeek Harness captures no auxiliary class |
-| `--harness-auto-mode-model` | main agent model | Optional model ID for Claude Code auto-mode classifier requests |
+| `--harness-no-skip-permissions` | off | Do not use bypass-permissions mode (Codex and DeepSeek Harness then default to `workspace-write`; Pi has no permission system) |
+| `--harness-permission-mode` | unset | Claude Code: `auto`, `bypassPermissions`, `acceptEdits`, `default`, `plan`. Codex: `danger-full-access`, `workspace-write`, `read-only` (plus the Claude names, mapped onto sandbox modes). DeepSeek Harness: `danger-full-access`, `workspace-write`, `read-only` (plus the Claude names, mapped). Pi has no permission system — rejected |
+| `--harness-include-auxiliary` | off | Train auxiliary requests (auto-mode classifier, titles) instead of masking them (`--exclude-request-classes ''`); Codex, Pi and DeepSeek Harness capture no auxiliary class |
+| `--harness-auto-mode-model` | main agent model | Optional model ID for Claude Code auto-mode classifier requests (Claude Code only) |
 | `--harness-env KEY=VALUE` | none | Extra environment variable (repeatable) |
 | `--harness-arg ARG` | none | Extra harness CLI argument (repeatable) |
 | `--harness-header 'Name: Value'` | from LLM config | Extra HTTP header sent by the harness (forwarded by the proxy to the upstream) |
@@ -263,8 +300,10 @@ reaches ~160k tokens. Compaction requests are captured as their own trajectory
 (kind `compaction`) and labelled in the export, so the trajectory series shows
 the pre-compaction conversation, the summary call, and the continuation. For
 DeepSeek Harness the same percentage becomes
-`compaction-basic.thresholdRatio` in the `--patch` overlay (its summary call is
-an ordinary main-conversation turn in the capture).
+`compaction-basic.thresholdRatio` in the `--patch` overlay, for Pi
+`compaction.reserveTokens`, and for Codex
+`model_auto_compact_token_limit` (their summary calls are ordinary
+main-conversation turns in the capture).
 
 ### Sampling / request parameters
 
@@ -414,6 +453,100 @@ through the proxy overlay.
   glibc/manylinux wheels only (`linux-x64`, `linux-arm64`) — musl images need a
   separately built payload seeded with `--wheel`.
 
+### Codex CLI specifics
+
+Select it with `--harness codex` (pinned CLI `0.177.4`). The adapter runs the
+static release binary headless:
+
+```text
+codex exec --json --skip-git-repo-check --ephemeral --sandbox <mode> -m <model> "<instruction>"
+```
+
+Codex speaks the **OpenAI Responses API**: the adapter writes a benchmark-only
+provider into `$CODEX_HOME/config.toml` whose `base_url` is the capture proxy
+(`<proxy>/v1`, `wire_api = "responses"`), with the container holding only a dummy
+key (`env_key`). The proxy implements `/v1/responses` and converts the traffic
+to OpenAI Chat-Completions for the benchmark backend in both directions. The
+vendored proxy normalizes Codex's `developer` messages to the Chat-Completions
+`system` role, which most open-model chat templates require.
+
+- **Permissions:** `--harness-permission-mode` maps onto Codex sandbox modes:
+  `danger-full-access` / `bypassPermissions` / `auto` → unrestricted (default
+  when skip-permissions is on), `workspace-write` / `acceptEdits` / `default` →
+  workspace-confined, `plan` / `read-only` → read-only. Approvals are always
+  `never` (headless has no approval responder): a sandbox-confined command that
+  needs escalation fails and is reported to the model instead of hanging.
+- **Compaction:** `--harness-context-window` becomes `model_context_window` and
+  `--harness-compaction-threshold` becomes `model_auto_compact_token_limit`
+  (percentage of the window). Summary calls arrive as ordinary
+  main-conversation turns in the capture.
+- **Non-essential traffic:** update checks, analytics, feedback, web search,
+  multi-agent and memory features are disabled in the generated config; the
+  Responses WebSocket transport is turned off (the proxy speaks plain HTTP) and
+  provider retries are set to zero.
+- **Limitations:** `--harness-max-turns` is unsupported (no turn cap); use
+  `--conversation-timeout`. `--harness-max-output-tokens` is not configurable in
+  Codex (use `--request-param max_tokens=<n>`, which the proxy forces upstream).
+  `--harness-bare` and `--harness-auto-mode-model` are Claude Code-specific and
+  rejected. Request classes are not labelled.
+- **Output:** `--json` streams NDJSON events to the harness log
+  (`.harness.jsonl`); the last `turn.completed` event plus the last
+  `agent_message` item is parsed into `history.run.result` (`type`, `usage`,
+  `text`); `turn.failed`/`error` events are kept on failure. State lives under
+  `/tmp/harness/codex-home` inside the container and is discarded with it.
+- **Distribution:** `harness-prepare --harness codex` downloads the pinned
+  GitHub release tarball and extracts its single statically linked (musl) binary,
+  which runs on glibc and musl images alike (`linux-x64`, `linux-arm64`).
+
+### Pi specifics
+
+Select it with `--harness pi` (pinned `@earendil-works/pi-coding-agent`
+`1.10.0`). Pi publishes a self-contained Bun-compiled release binary, so its
+adapter runs the binary headless with no Node.js in the container:
+
+```text
+pi --mode json --no-session --agent-dir /tmp/harness/pi-agent \
+   --provider benchmark --model <model> --tools read,bash,edit,write \
+   --thinking off --no-extensions --no-skills --no-prompt-templates --no-mcp \
+   --no-approve "<instruction>"
+```
+
+Pi speaks OpenAI Chat-Completions directly. The adapter writes two files into an
+isolated agent directory (`$PI_CODING_AGENT_DIR`, `/tmp/harness/pi-agent`):
+
+- `models.json` — a benchmark-only provider (`api: openai-completions`,
+  `baseUrl: <proxy>/v1`, dummy capture key) declaring the served model with the
+  configured `contextWindow` / `maxTokens`; compatibility switches disable
+  `store`, the developer role, harness-sent `reasoning_effort` and prompt-cache
+  keys for generic OpenAI-compatible gateways.
+- `settings.json` — selects that provider/model and disables analytics, prompt
+  cache warming, harness-level retries and thinking. `--harness-compaction-threshold`
+  becomes `compaction.reserveTokens` (the context each run keeps free);
+  `keepRecentTokens` is derived from the context window.
+
+`PI_OFFLINE=1` disables startup requests to `pi.dev` (version checks and model
+catalog refreshes). Project-provided extensions/skills/prompt templates/MCP
+servers are disabled and project trust is not granted, so a repository cannot
+change harness behavior; `AGENTS.md` context files (the harness memory file) are
+still loaded from the agent dir and the repository.
+
+- **Permissions:** Pi has no permission system (the container is the sandbox;
+  it never prompts before tool calls), so `--harness-permission-mode` is
+  rejected. The tool set is fixed to `read,bash,edit,write`.
+- **Limitations:** `--harness-max-turns` is unsupported (no turn cap); use
+  `--conversation-timeout`. `--harness-bare` and `--harness-auto-mode-model` are
+  Claude Code-specific and rejected. Images are not enabled on the declared
+  model (text-only benchmarks). No auxiliary model calls are made; compaction
+  summaries are ordinary main-conversation turns in the capture.
+- **Output:** `--mode json` streams NDJSON events to the harness log
+  (`.harness.jsonl`); the terminal `agent_settled` event (and the last turn's
+  stop reason) is parsed into `history.run.result`. `--mode json` exits zero even
+  when a model call fails, so the stop reason/error are recorded in the result.
+- **Distribution:** `harness-prepare --harness pi` downloads the pinned GitHub
+  release tarball and extracts the single native binary (`linux-x64`,
+  `linux-arm64`). The binary needs glibc ≥ 2.17, so Alpine/musl images are not
+  supported.
+
 ### Upstream model resolution
 
 The rollout manager needs the OpenAI-compatible URL, key and model name:
@@ -427,26 +560,28 @@ The rollout manager needs the OpenAI-compatible URL, key and model name:
 - the harness is told the resolved model name (`--harness-model` overrides it).
 
 Headers configured under `litellm_params.extra_headers` in the LLM config are
-injected into the harness requests via `ANTHROPIC_CUSTOM_HEADERS`, so provider
-beta flags keep working through the proxy. Transport/auth/routing headers are
-stripped.
+injected into the harness requests (via `ANTHROPIC_CUSTOM_HEADERS` for Claude
+Code, as provider `http_headers` for Codex and as provider `headers` for Pi),
+so provider beta flags keep working through the proxy. Transport/auth/routing
+headers are stripped.
 
 ## What happens per instance
 
 1. The official task image is pulled (if missing) and a long-lived container is
    started from it (`--entrypoint sleep infinity`); no agent server is involved.
 2. The portable harness payload is installed (`docker cp`) or mounted
-   (`-v ...:ro`), then smoke-checked inside the container (`claude --version`
-   for Claude Code, the runtime executable's `--version` for DeepSeek Harness).
+   (`-v ...:ro`), then smoke-checked inside the container (`--version` of the
+   installed binary for Claude Code, Codex, Pi and DeepSeek Harness).
 3. The repository is reset to the dataset `base_commit`
    (`/testbed` for SWE-bench, `/<repo>` for SWE-rebench-V2) and pre-existing
    untracked files are recorded so image build artifacts never leak into the
    patch.
 4. One `rollout-manager` process is started on the host, bound to the Docker
    bridge gateway, and the harness runs headless inside the container (Claude
-   Code with `-p --output-format stream-json`; DeepSeek Harness with
-   `--profile headless --json`), with its model endpoint pointing at the proxy.
-5. The harness stream-json log is streamed line-by-line to the output directory
+   Code with `-p --output-format stream-json`; Codex with `exec --json`; Pi with
+   `--mode json`; DeepSeek Harness with `--profile headless --json`), with its
+   model endpoint pointing at the proxy.
+5. The harness JSONL event log is streamed line-by-line to the output directory
    (line-buffered, so `tail -f` shows events live while the run is in progress;
    stderr is interleaved); the proxy is finalized (`POST /rollout/finish`) and
    the export is validated.
@@ -458,8 +593,9 @@ stripped.
 ## Outputs
 
 Everything lands in the evaluator's structured output directory, under
-`.../harnesses/<harness>/` (`claude-code` or `deepseek-harness`; separate from
-OpenHands runs, so resume and attempt bookkeeping never mix):
+`.../harnesses/<harness>/` (`claude-code`, `codex`, `pi` or
+`deepseek-harness`; separate from OpenHands runs, so resume and attempt
+bookkeeping never mix):
 
 ```text
 <eval_output_dir>/harnesses/<harness>/
