@@ -20,6 +20,7 @@ from benchmarks.utils.harnesses.config import (
     harness_config_from_args,
     merge_request_params,
 )
+from benchmarks.utils.routing_key import routing_key_enabled, routing_key_headers
 from openhands.sdk import LLM, get_logger
 
 
@@ -48,8 +49,6 @@ _PROXY_OWNED_HEADERS = frozenset(
         "x-api-key",
         "content-type",
         "host",
-        "x-smg-routing-key",
-        "x-session-id",
     }
 )
 
@@ -106,10 +105,17 @@ def load_llm_config(
     config_data = cast(dict[str, Any], llm_config)
     litellm_params = llm_config.get("litellm_params") or {}
     extra_headers = dict(litellm_params.get("extra_headers") or {})
+    # When routing keys are enabled the proxy owns the routing headers (the two
+    # defaults plus any extra names from OH_ROUTING_KEY_HEADERS), so they are
+    # never forwarded to the harness. When disabled, static headers from the
+    # config are ordinary provider headers and pass through.
+    proxy_owned_headers = set(_PROXY_OWNED_HEADERS)
+    if routing_key_enabled():
+        proxy_owned_headers.update(header.lower() for header in routing_key_headers())
     forwardable = {
         str(name): str(value)
         for name, value in extra_headers.items()
-        if name.lower() not in _PROXY_OWNED_HEADERS
+        if name.lower() not in proxy_owned_headers
     }
     llm = LLM.model_validate(llm_config)
     request_params = extract_llm_request_params(config_data)

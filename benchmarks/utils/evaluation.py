@@ -17,7 +17,7 @@ from typing import Callable, List, Optional, Tuple
 from uuid import UUID
 
 from lmnr import Laminar
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr
 from tqdm import tqdm
 
 from benchmarks.utils.constants import OUTPUT_FILENAME
@@ -30,6 +30,10 @@ from benchmarks.utils.models import (
     EvalMetadata,
     EvalOutput,
     RemoteRuntimeAllocation,
+)
+from benchmarks.utils.routing_key import (
+    apply_routing_key_to_llm,
+    maybe_generate_routing_key,
 )
 from openhands.sdk import get_logger
 from openhands.sdk.critic import CriticBase
@@ -108,6 +112,35 @@ class Evaluation(ABC, BaseModel):
     current_attempt: int = Field(
         default=1, description="Current attempt number (1-indexed)"
     )
+
+    _current_routing_key: str | None = PrivateAttr(default=None)
+    _routing_key_initialized: bool = PrivateAttr(default=False)
+
+    def _begin_rollout_routing(self) -> str | None:
+        """Assign a fresh routing key to this rollout and apply it to the LLM.
+
+        Called once per rollout (instance attempt or retry) in the worker. The
+        key is also cached for modes that pass it explicitly to their adapter
+        (mini-swe-agent and blackbox harnesses). Disabled via
+        ``OH_ROUTING_KEY_ENABLED``, in which case the LLM config is untouched
+        and ``None`` is returned.
+        """
+        key = maybe_generate_routing_key()
+        self._current_routing_key = key
+        self._routing_key_initialized = True
+        if key is not None:
+            apply_routing_key_to_llm(self.metadata.llm, key)
+        return key
+
+    def rollout_routing_key(self) -> str | None:
+        """Routing key for the current rollout.
+
+        Lazily generates one when the rollout was not started through the normal
+        worker path (e.g. a direct ``evaluate_instance`` test).
+        """
+        if not self._routing_key_initialized:
+            return self._begin_rollout_routing()
+        return self._current_routing_key
 
     def model_post_init(self, __context) -> None:
         """Save metadata to output directory after initialization."""
@@ -661,6 +694,18 @@ class Evaluation(ABC, BaseModel):
                 os.environ["LMNR_SPAN_CONTEXT"] = exec_span_ctx or ""
 
                 try:
+                    # Fresh routing key for this rollout attempt (headers are
+                    # applied to the LLM before any adapter manages requests).
+                    routing_key = self._begin_rollout_routing()
+                    if routing_key is not None:
+                        logger.debug(
+                            "[child] routing key id=%s attempt=%d retry=%d key=%s",
+                            instance.id,
+                            critic_attempt,
+                            retry_count + 1,
+                            routing_key,
+                        )
+
                     # Calculate resource factor based on runtime failures
                     resource_factor = self._calculate_resource_factor(
                         runtime_failure_count

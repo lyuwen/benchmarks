@@ -160,7 +160,7 @@ class ScaleSWEMiniEvaluation(ScaleSWEEvaluation):
             workspace=workspace,
             instruction=instruction,
             settings=settings,
-            rollout_key=str(uuid.uuid4()),
+            rollout_key=self.rollout_routing_key(),
         )
 
         git_patch = rollout.submission

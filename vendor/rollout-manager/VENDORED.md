@@ -18,6 +18,13 @@ being fetched from GitHub at `uv sync` time.
   a `request_params` `model` entry. The overlay is visible in the captured
   per-turn `request`, so exports stay self-describing.
 - Tests for the overlay and for `--request-params` parsing/validation.
+- `--routing-key`, `--routing-headers` and `--no-routing`: make the backend
+  routing headers configurable. Without the new flags the behaviour is unchanged
+  (both default headers set to a fresh `rollout-<hex>` key per launch).
+  `--routing-key` sets the exact key, `--routing-headers` replaces the header
+  list (comma-separated), and `--no-routing` disables injecting and replacing
+  routing headers. Used by the benchmark host to align the proxy with the shared
+  routing-key environment configuration (`OH_ROUTING_KEY_*`).
 - `--log-upstream-requests {summary,full}` and
   `--log-upstream-max-chars`: opt-in logging of the requests sent to the backend
   (`summary`: method/url/body shape/header names; `full`: redacted headers plus

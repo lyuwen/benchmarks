@@ -17,21 +17,26 @@ from pydantic import BaseModel, Field, SecretStr
 
 from benchmarks.utils.miniswe.availability import require_miniswe
 from benchmarks.utils.miniswe.history import redact_secrets
+from benchmarks.utils.routing_key import (
+    DEFAULT_ROUTING_KEY_HEADERS,
+    apply_routing_key_to_extra_headers,
+)
 from openhands.sdk import LLM, get_logger
 
 
 logger = get_logger(__name__)
 
-ROLLOUT_ID_HEADERS = ("X-SMG-Routing-Key", "X-Session-ID")
-"""Headers refreshed once per rollout when present in the LLM config.
+ROLLOUT_ID_HEADERS = DEFAULT_ROUTING_KEY_HEADERS
+"""Default per-rollout identity headers.
 
 - ``X-SMG-Routing-Key``: router affinity for sglang/llm-proxy (all requests of a
   rollout are pinned to the same backend).
 - ``X-Session-ID``: gateway/runtime session correlation.
 
-A header is only refreshed when the operator configured it, so the adapter never
-injects provider-specific headers on its own. Both receive the rollout key, so
-they are stable across the requests of one rollout and unique across rollouts.
+Both are injected by default and set to the rollout key; extra header names can
+be configured with ``OH_ROUTING_KEY_HEADERS`` (see
+:mod:`benchmarks.utils.routing_key`). Disable the mechanism with
+``OH_ROUTING_KEY_ENABLED=0``.
 """
 
 
@@ -58,10 +63,11 @@ def build_mini_model(
         llm: The benchmark's OpenHands LLM config. Read at rollout time so the
             per-attempt temperature adjustment made by ``Evaluation`` applies.
         rollout_key: Fresh identifier reused for the per-rollout identity
-            headers. Every header from :data:`ROLLOUT_ID_HEADERS` present in the
-            LLM config is set to this value, so a rollout's requests share one
-            router affinity (``X-SMG-Routing-Key``) and session id
-            (``X-Session-ID``).
+            headers. Every routing header (the two defaults plus any extra from
+            ``OH_ROUTING_KEY_HEADERS``) is set to this value, so a rollout's
+            requests share one router affinity (``X-SMG-Routing-Key``) and
+            session id (``X-Session-ID``). When ``None`` and routing keys are
+            enabled, a fresh key is generated.
         timeout: Hard per-request timeout in seconds (rollout budget), defaulting
             to the LLM config's own timeout.
 
@@ -132,23 +138,13 @@ def litellm_model_kwargs(
 
 
 def _apply_rollout_id_headers(kwargs: dict[str, Any], rollout_key: str | None) -> None:
-    """Set configured per-rollout identity headers to this rollout's key.
+    """Set the per-rollout routing headers to ``rollout_key``.
 
-    Only headers the operator already configured are touched; unknown headers
-    pass through unchanged and no header is injected when absent.
+    Delegates to the shared routing-key helper, which injects the two default
+    headers (and any ``OH_ROUTING_KEY_HEADERS`` extras), preserves unrelated
+    headers and is a no-op when ``OH_ROUTING_KEY_ENABLED`` disables routing keys.
     """
-    if not rollout_key:
-        return
-    headers = kwargs.get("extra_headers")
-    if not isinstance(headers, dict):
-        return
-    configured = [header for header in ROLLOUT_ID_HEADERS if header in headers]
-    if not configured:
-        return
-    updated = dict(headers)
-    for header in configured:
-        updated[header] = rollout_key
-    kwargs["extra_headers"] = updated
+    apply_routing_key_to_extra_headers(kwargs, rollout_key)
 
 
 def _optional_float(value: Any) -> float | None:

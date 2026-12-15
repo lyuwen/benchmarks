@@ -113,6 +113,7 @@ class SWERebenchV2HarnessEvaluation(SWERebenchV2Evaluation):
             output_dir=self.metadata.eval_output_dir,
             config=self.harness_config,
             llm=self.metadata.llm,
+            routing_key=self.rollout_routing_key(),
         )
         try:
             policy = resolve_network_policy("docker")

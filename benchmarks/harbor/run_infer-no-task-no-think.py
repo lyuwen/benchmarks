@@ -1548,14 +1548,6 @@ def main() -> None:
     assert isinstance(llm_config, dict), (
         f"LLM config {llm_config_path} must resolve to a JSON object"
     )
-    # Extra header for sglang rounting - testing
-    litellm_params = llm_config.get("litellm_params", {})
-    extra_headers = litellm_params.get("extra_headers", {})
-    routing_key = "zj-deepswe-oh-" + str(uuid.uuid4())
-    extra_headers["X-SMG-Routing-Key"] = routing_key
-    extra_headers["X-Session-ID"] = routing_key
-    litellm_params["extra_headers"] = extra_headers
-    llm_config["litellm_params"] = litellm_params
     llm = LLM.model_validate(llm_config)
     # llm = LLM.model_validate_json(llm_config)
     logger.info("Using LLM config: %s", llm.model_dump_json(indent=2))

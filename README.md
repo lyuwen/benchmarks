@@ -182,6 +182,38 @@ uv run python -m benchmarks.swebench.run_infer_miniswe model.json \
 See **[docs/miniswe.md](docs/miniswe.md)** for CLI mapping, history format,
 patch/submission semantics and the verification matrix.
 
+### Routing / rollout keys (on by default)
+
+Every rollout (one instance attempt or retry) is assigned a fresh routing key
+that is shared by all of its model requests. The key is sent in two default HTTP
+headers — `X-SMG-Routing-Key` (router affinity for SGLang/llm-proxy) and
+`X-Session-ID` (gateway/session correlation) — so a gateway pins the whole
+rollout to the same backend worker and reuses its prefix cache. This is **on by
+default** in every inference mode: OpenHands SDK agent runs, mini-swe-agent runs
+and blackbox harness runs.
+
+Configure it with environment variables:
+
+| Variable | Effect |
+| --- | --- |
+| `OH_ROUTING_KEY_ENABLED` | Default on. Set to `0`, `false`, `no` or `off` to disable injection/refresh. |
+| `OH_ROUTING_KEY_PREFIX` | Prefix of generated keys (default `rollout-`). Set it to an empty string to omit the prefix. |
+| `OH_ROUTING_KEY_HEADERS` | Comma-separated extra header names that also receive the key, in addition to the two defaults. |
+
+```bash
+# Disable routing keys for a run
+OH_ROUTING_KEY_ENABLED=0 uv run swebench-infer .llm_config/model.json
+
+# Customize the key prefix (generated keys look like eval-<32 hex chars>)
+OH_ROUTING_KEY_PREFIX=eval- uv run swebench-infer-harnesses .llm_config/model.json --harness claude-code
+
+# Add a custom routing header alongside the two defaults
+OH_ROUTING_KEY_HEADERS=X-Trace-Id uv run python -m benchmarks.swebench.run_infer_miniswe .llm_config/model.json
+```
+
+A key is stable across all requests of one rollout and fresh for each attempt or
+retry. When disabled, no routing headers are injected or refreshed.
+
 ## Triggering Cloud Evals from This Repo
 
 This repo exposes a manual GitHub Actions workflow that dispatches the `run-eval.yml` workflow in the Software Agent SDK. It is useful when you want to launch evals from the benchmarks repo without switching to the SDK repo.

@@ -12,6 +12,7 @@ import aiohttp
 import pytest
 from aiohttp import web
 
+import rollout_manager.server as server_module
 from rollout_manager.server import (
     Config,
     _redacted_headers,
@@ -634,6 +635,99 @@ def test_routing_key_is_fresh_for_every_service_launch(tmp_path):
         assert len(set(keys)) == 2
 
     asyncio.run(scenario())
+
+
+def test_routing_headers_support_explicit_key_and_names(tmp_path):
+    upstream = FakeUpstream()
+    upstream.reply(content="ok")
+    output = tmp_path / "session.json"
+
+    async def scenario():
+        async with _serve(upstream.app()) as upstream_url:
+            config = _config(
+                upstream_url,
+                output,
+                routing_key="rollout-fixed",
+                routing_headers=("X-SMG-Routing-Key", "X-Custom-Session"),
+            )
+            async with _serve(build_app(config)) as proxy_url:
+                async with aiohttp.ClientSession() as client:
+                    await client.post(
+                        f"{proxy_url}/v1/chat/completions",
+                        json={"model": "m", "messages": [{"role": "user", "content": "hi"}]},
+                        headers={"X-SMG-Routing-Key": "client-spoof", "X-Custom-Session": "client-spoof"},
+                    )
+                    status = await (await client.get(f"{proxy_url}/rollout/status")).json()
+
+        assert status["routing_key"] == "rollout-fixed"
+        forwarded = upstream.headers[0]
+        assert _header(forwarded, "x-smg-routing-key") == "rollout-fixed"
+        assert _header(forwarded, "x-custom-session") == "rollout-fixed"
+        assert _header(forwarded, "x-session-id") is None
+
+    asyncio.run(scenario())
+
+
+def test_routing_headers_can_be_disabled(tmp_path):
+    upstream = FakeUpstream()
+    upstream.reply(content="ok")
+    output = tmp_path / "session.json"
+
+    async def scenario():
+        async with _serve(upstream.app()) as upstream_url:
+            config = _config(upstream_url, output, routing_enabled=False)
+            async with _serve(build_app(config)) as proxy_url:
+                async with aiohttp.ClientSession() as client:
+                    await client.post(
+                        f"{proxy_url}/v1/chat/completions",
+                        json={"model": "m", "messages": [{"role": "user", "content": "hi"}]},
+                    )
+                    status = await (await client.get(f"{proxy_url}/rollout/status")).json()
+
+        assert status["routing_key"] is None
+        forwarded = upstream.headers[0]
+        assert _header(forwarded, "x-smg-routing-key") is None
+        assert _header(forwarded, "x-session-id") is None
+
+    asyncio.run(scenario())
+
+
+def test_main_maps_routing_flags_to_config(tmp_path, monkeypatch):
+    captured: list[Config] = []
+
+    def fake_build_app(config: Config) -> object:
+        captured.append(config)
+        return object()
+
+    monkeypatch.setattr(server_module, "build_app", fake_build_app)
+    monkeypatch.setattr(server_module.web, "run_app", lambda *args, **kwargs: None)
+
+    base_args = [
+        "--upstream",
+        "http://127.0.0.1:9999/v1",
+        "--output",
+        str(tmp_path / "out.json"),
+        "--session-id",
+        "s",
+    ]
+    server_module.main(
+        [
+            *base_args,
+            "--routing-key",
+            "explicit-key",
+            "--routing-headers",
+            "X-SMG-Routing-Key,X-Custom",
+        ]
+    )
+    server_module.main([*base_args, "--no-routing"])
+
+    enabled, disabled = captured
+    assert enabled.routing_enabled is True
+    assert enabled.routing_key == "explicit-key"
+    assert enabled.routing_headers == ("X-SMG-Routing-Key", "X-Custom")
+    assert disabled.routing_enabled is False
+    assert disabled.routing_key is None
+    assert disabled.routing_headers == ("X-SMG-Routing-Key", "X-Session-ID")
 
 
 # ---------------------------------------------------------------------------

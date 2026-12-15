@@ -566,8 +566,20 @@ The rollout manager needs the OpenAI-compatible URL, key and model name:
 Headers configured under `litellm_params.extra_headers` in the LLM config are
 injected into the harness requests (via `ANTHROPIC_CUSTOM_HEADERS` for Claude
 Code, as provider `http_headers` for Codex and as provider `headers` for Pi),
-so provider beta flags keep working through the proxy. Transport/auth/routing
-headers are stripped.
+so provider beta flags keep working through the proxy. Transport/auth headers
+are stripped. When routing keys are enabled (the default), routing headers from
+the LLM config are stripped too because the proxy owns the backend routing
+headers; when disabled, they pass through like any other provider header.
+
+The two default backend routing headers are `X-SMG-Routing-Key` (router
+affinity) and `X-Session-ID` (session correlation). Their value is the rollout's
+routing key, generated per instance attempt and shared by every upstream request
+of that rollout. The benchmark host passes it to the proxy as `--routing-key`
+along with `--routing-headers`; `OH_ROUTING_KEY_PREFIX` changes the generated key
+prefix (default `rollout-`), `OH_ROUTING_KEY_HEADERS` appends extra header names,
+and `OH_ROUTING_KEY_ENABLED=0` disables injection via `--no-routing`. These are
+the same environment variables used by the OpenHands SDK and mini-swe-agent
+entry points (see the repository README).
 
 ## What happens per instance
 

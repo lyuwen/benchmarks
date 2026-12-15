@@ -281,6 +281,7 @@ def run_mini_rollout(
                 build_litellm_summarizer(
                     llm=llm,
                     timeout=settings.timeout_seconds,
+                    rollout_key=rollout_key,
                 ),
             ),
         )

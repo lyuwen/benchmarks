@@ -168,7 +168,7 @@ class Z021DataMiniEvaluation(Z021DataEvaluation):
             workspace=workspace,
             instruction=instruction,
             settings=settings,
-            rollout_key=str(uuid.uuid4()),
+            rollout_key=self.rollout_routing_key(),
         )
 
         # The submitted bytes are the candidate; the worktree diff is deliberately

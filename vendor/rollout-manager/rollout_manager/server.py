@@ -91,7 +91,9 @@ _SAFE_FILENAME = re.compile(r"[^A-Za-z0-9._-]+")
 
 # Routing headers the proxy sets itself so a backend (e.g. an SGLang gateway)
 # pins every forwarded request to the same worker/cache. Their value is a fresh
-# per-launch routing key; client-supplied values for these names are replaced.
+# per-launch routing key (or the explicit --routing-key); client-supplied values
+# for configured names are replaced. --routing-headers adds/replaces names and
+# --no-routing disables the behaviour.
 _ROUTING_HEADER_NAMES = ("X-SMG-Routing-Key", "X-Session-ID")
 
 # Request fields a --request-params overlay must never replace: they define the
@@ -169,6 +171,12 @@ class Config:
     # launchers to apply the configured sampling parameters (temperature,
     # top_p, reasoning_effort, ...) to harness traffic that does not carry them.
     request_params: dict[str, Any] = field(default_factory=dict)
+    # Backend routing headers. Enabled by default with a fresh per-launch key and
+    # the two default header names; --routing-key/--routing-headers override them
+    # and --no-routing disables injecting and replacing them.
+    routing_enabled: bool = True
+    routing_key: str | None = None
+    routing_headers: tuple[str, ...] = _ROUTING_HEADER_NAMES
     # Opt-in debug logging of the requests sent to the backend: "off",
     # "summary" (method/url/header names/body shape) or "full" (redacted headers
     # plus the request body, truncated to log_upstream_max_chars).
@@ -383,8 +391,15 @@ class RolloutProxy:
         self.config = config
         # Every service launch gets its own routing key, shared by all forwarded
         # requests so the backend routes this captured session consistently
-        # without colliding with other launches.
-        self.routing_key = f"rollout-{secrets.token_hex(16)}"
+        # without colliding with other launches. An explicit key/header list lets
+        # the benchmark host align this proxy with its own rollout key config.
+        self.routing_headers = (
+            tuple(config.routing_headers) if config.routing_enabled and config.routing_headers else ()
+        )
+        if self.routing_headers:
+            self.routing_key: str | None = config.routing_key or f"rollout-{secrets.token_hex(16)}"
+        else:
+            self.routing_key = None
         self.capture = RolloutCapture(
             config.output,
             session_id=config.session_id,
@@ -468,10 +483,11 @@ class RolloutProxy:
         Every end-to-end header is copied as-is. Transport/hop-by-hop headers and
         the ones the proxy owns are regenerated (see ``_NOT_FORWARDED_HEADERS``).
         An explicit ``--upstream-api-key`` overrides a forwarded ``Authorization``.
-        Backend routing headers (``X-SMG-Routing-Key``, ``X-Session-ID``) are set
-        to this launch's routing key, replacing any client-supplied value.
+        Backend routing headers (default ``X-SMG-Routing-Key`` and
+        ``X-Session-ID``) are set to this launch's routing key, replacing any
+        client-supplied value; ``--no-routing`` disables both.
         """
-        routing_names = {name.lower() for name in _ROUTING_HEADER_NAMES}
+        routing_names = {name.lower() for name in self.routing_headers}
         headers = [
             (name, value)
             for name, value in request.headers.items()
@@ -479,7 +495,8 @@ class RolloutProxy:
             and name.lower() not in routing_names
             and not (name.lower() == "authorization" and self.config.upstream_api_key)
         ]
-        headers.extend((name, self.routing_key) for name in _ROUTING_HEADER_NAMES)
+        if self.routing_key is not None:
+            headers.extend((name, self.routing_key) for name in self.routing_headers)
         if content_type:
             headers.append(("Content-Type", "application/json"))
         if self.config.upstream_api_key:
@@ -1029,6 +1046,25 @@ def _build_parser() -> argparse.ArgumentParser:
             "Defaults to $ROLLOUT_REQUEST_PARAMS."
         ),
     )
+    parser.add_argument(
+        "--routing-key",
+        default=None,
+        help=("Explicit value for backend routing headers (default: a fresh 'rollout-<hex>' key per launch)."),
+    )
+    parser.add_argument(
+        "--routing-headers",
+        default=None,
+        help=(
+            "Comma-separated header names set to the routing key (default: "
+            "X-SMG-Routing-Key,X-Session-ID; set empty to disable)."
+        ),
+    )
+    parser.add_argument(
+        "--no-routing",
+        dest="routing_enabled",
+        action="store_false",
+        help="Do not inject or replace backend routing headers.",
+    )
     parser.add_argument("--host", default="0.0.0.0", help="Bind host.")
     parser.add_argument("--port", type=int, default=30001, help="Bind port.")
     parser.add_argument("--request-timeout-sec", type=float, default=900.0, help="Upstream read timeout.")
@@ -1109,6 +1145,10 @@ def main(argv: list[str] | None = None) -> None:
     exclude_request_classes = tuple(
         value.strip().lower() for value in str(args.exclude_request_classes or "").split(",") if value.strip()
     )
+    if args.routing_headers is None:
+        routing_headers = _ROUTING_HEADER_NAMES
+    else:
+        routing_headers = tuple(header.strip() for header in str(args.routing_headers).split(",") if header.strip())
     try:
         request_params = parse_request_params(args.request_params or os.environ.get("ROLLOUT_REQUEST_PARAMS"))
     except ValueError as exc:
@@ -1138,6 +1178,9 @@ def main(argv: list[str] | None = None) -> None:
         metadata=metadata,
         exclude_request_classes=exclude_request_classes,
         request_params=request_params,
+        routing_enabled=args.routing_enabled,
+        routing_key=args.routing_key,
+        routing_headers=routing_headers,
         log_upstream_requests=args.log_upstream_requests,
         log_upstream_max_chars=args.log_upstream_max_chars,
         log_client_requests=args.log_client_requests,

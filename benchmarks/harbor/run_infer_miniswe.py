@@ -218,7 +218,7 @@ class HarborMiniEvaluation(HarborEvaluation):
             workspace=workspace,
             instruction=task.instruction,
             settings=mini_settings,
-            rollout_key=str(uuid.uuid4()),
+            rollout_key=self.rollout_routing_key(),
         )
         duration = time.monotonic() - started
 

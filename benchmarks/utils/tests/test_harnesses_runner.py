@@ -16,7 +16,10 @@ from benchmarks.utils.harnesses import history_io, runner
 from benchmarks.utils.harnesses.claude_code import HarnessRun
 from benchmarks.utils.harnesses.config import HarnessConfig
 from benchmarks.utils.harnesses.distribution import HarnessDistribution
-from benchmarks.utils.harnesses.rollout import RolloutManagerError
+from benchmarks.utils.harnesses.rollout import (
+    RolloutManagerError,
+    rollout_manager_command,
+)
 from benchmarks.utils.harnesses.workspace import ProcessOutcome
 from benchmarks.utils.models import EvalInstance
 from benchmarks.utils.tests.harness_fakes import (
@@ -505,6 +508,93 @@ def test_start_rollout_manager_passes_request_params(
     assert manager_config.log_upstream_max_chars == 5000
     assert manager_config.log_client_requests == "full"
     assert manager_config.log_client_max_chars == 7000
+
+
+def test_prepare_rollout_manager_uses_rollout_routing_key(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    for name in (
+        "OH_ROUTING_KEY_ENABLED",
+        "OH_ROUTING_KEY_PREFIX",
+        "OH_ROUTING_KEY_HEADERS",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    captured: dict[str, Any] = {}
+
+    class FakeRolloutManager:
+        def __init__(self, config: Any) -> None:
+            captured["config"] = config
+
+        def start(self) -> None:
+            captured["started"] = True
+
+    monkeypatch.setattr(runner, "RolloutManager", FakeRolloutManager)
+    config = HarnessConfig(rollout_bind_host="172.17.0.1")
+    llm = LLM(
+        model="openai/served-model",
+        base_url="http://127.0.0.1:9999",
+        api_key="secret",
+    )
+
+    runner.prepare_rollout_manager(
+        instance_id="i1",
+        attempt=2,
+        output_dir=str(tmp_path),
+        config=config,
+        llm=llm,
+        routing_key="eval-fixed-key",
+    )
+
+    assert captured["started"] is True
+    manager_config = captured["config"]
+    assert manager_config.routing_key == "eval-fixed-key"
+    assert manager_config.routing_enabled is True
+    assert manager_config.routing_headers == (
+        "X-SMG-Routing-Key",
+        "X-Session-ID",
+    )
+
+
+def test_prepare_rollout_manager_respects_routing_disable(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    for name in (
+        "OH_ROUTING_KEY_ENABLED",
+        "OH_ROUTING_KEY_PREFIX",
+        "OH_ROUTING_KEY_HEADERS",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("OH_ROUTING_KEY_ENABLED", "0")
+    captured: dict[str, Any] = {}
+
+    class FakeRolloutManager:
+        def __init__(self, config: Any) -> None:
+            captured["config"] = config
+
+        def start(self) -> None:
+            captured["started"] = True
+
+    monkeypatch.setattr(runner, "RolloutManager", FakeRolloutManager)
+    config = HarnessConfig(rollout_bind_host="172.17.0.1")
+    llm = LLM(
+        model="openai/served-model",
+        base_url="http://127.0.0.1:9999",
+        api_key="secret",
+    )
+
+    runner.prepare_rollout_manager(
+        instance_id="i1",
+        attempt=2,
+        output_dir=str(tmp_path),
+        config=config,
+        llm=llm,
+        routing_key=None,
+    )
+
+    manager_config = captured["config"]
+    assert manager_config.routing_key is None
+    assert manager_config.routing_enabled is False
+    assert "--no-routing" in rollout_manager_command(manager_config)
 
 
 def test_untracked_project_memory_paths_skips_tracked_memory_files() -> None:

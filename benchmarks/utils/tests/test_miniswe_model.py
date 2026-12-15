@@ -16,6 +16,16 @@ from openhands.sdk import LLM
 pytest.importorskip("minisweagent")
 
 
+@pytest.fixture(autouse=True)
+def _clean_routing_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in (
+        "OH_ROUTING_KEY_ENABLED",
+        "OH_ROUTING_KEY_PREFIX",
+        "OH_ROUTING_KEY_HEADERS",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+
 def _llm(**overrides) -> LLM:
     config = {
         "model": "openai/gpt-4o-mini",
@@ -61,20 +71,72 @@ def test_rollout_headers_are_refreshed_together() -> None:
     }
 
 
-def test_session_id_alone_is_refreshed_per_rollout() -> None:
+def test_session_id_is_refreshed_and_defaults_injected() -> None:
     kwargs = litellm_model_kwargs(
         llm=_llm(extra_headers={"X-Session-ID": "stale-session"}),
         rollout_key="rollout-2",
     )
 
-    assert kwargs["extra_headers"] == {"X-Session-ID": "rollout-2"}
+    assert kwargs["extra_headers"] == {
+        "X-SMG-Routing-Key": "rollout-2",
+        "X-Session-ID": "rollout-2",
+    }
 
 
-def test_rollout_headers_are_not_injected_when_absent() -> None:
-    unchanged = litellm_model_kwargs(
+def test_rollout_headers_are_injected_by_default() -> None:
+    kwargs = litellm_model_kwargs(
         llm=_llm(extra_headers={"X-Test": "1"}), rollout_key="rollout-1"
     )
-    assert unchanged["extra_headers"] == {"X-Test": "1"}
+    assert kwargs["extra_headers"] == {
+        "X-Test": "1",
+        "X-SMG-Routing-Key": "rollout-1",
+        "X-Session-ID": "rollout-1",
+    }
+
+    no_headers = litellm_model_kwargs(
+        llm=_llm(extra_headers=None), rollout_key="rollout-1"
+    )
+    assert no_headers["extra_headers"] == {
+        "X-SMG-Routing-Key": "rollout-1",
+        "X-Session-ID": "rollout-1",
+    }
+
+
+def test_routing_key_is_generated_with_configured_prefix(monkeypatch) -> None:
+    monkeypatch.setenv("OH_ROUTING_KEY_PREFIX", "eval-")
+
+    kwargs = litellm_model_kwargs(llm=_llm(extra_headers=None))
+
+    headers = kwargs["extra_headers"]
+    key = headers["X-SMG-Routing-Key"]
+    assert key.startswith("eval-")
+    assert headers["X-Session-ID"] == key
+
+
+def test_extra_routing_headers_env_is_additive(monkeypatch) -> None:
+    monkeypatch.setenv("OH_ROUTING_KEY_HEADERS", "X-Custom-Trace")
+
+    kwargs = litellm_model_kwargs(llm=_llm(), rollout_key="rollout-1")
+
+    assert kwargs["extra_headers"] == {
+        "X-Test": "1",
+        "X-SMG-Routing-Key": "rollout-1",
+        "X-Session-ID": "rollout-1",
+        "X-Custom-Trace": "rollout-1",
+    }
+
+
+def test_routing_key_can_be_disabled(monkeypatch) -> None:
+    monkeypatch.setenv("OH_ROUTING_KEY_ENABLED", "0")
+
+    with_static = litellm_model_kwargs(
+        llm=_llm(extra_headers={"X-SMG-Routing-Key": "static", "X-Test": "1"}),
+        rollout_key="rollout-1",
+    )
+    assert with_static["extra_headers"] == {
+        "X-SMG-Routing-Key": "static",
+        "X-Test": "1",
+    }
 
     no_headers = litellm_model_kwargs(
         llm=_llm(extra_headers=None), rollout_key="rollout-1"

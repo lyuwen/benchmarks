@@ -439,6 +439,11 @@ Writes are atomic (`.<name>.tmp` + `os.replace`). `finish` is idempotent.
 --exclude-request-classes   Comma-separated request classes masked out of training
                             (e.g. auxiliary); they remain in the export
 --host HOST --port PORT     Bind address (default 0.0.0.0:30001)
+--routing-key KEY           Explicit value for backend routing headers
+                            (default: fresh rollout-<hex> per launch)
+--routing-headers LIST      Comma-separated routing header names set to the key
+                            (default: X-SMG-Routing-Key,X-Session-ID)
+--no-routing                Do not inject or replace backend routing headers
 --request-timeout-sec SEC   Upstream read timeout (default 900)
 --finish-wait-sec SEC       How long finish waits for in-flight turns (30)
 --max-turns N               Optional session turn cap (returns 429 past it)
@@ -460,8 +465,10 @@ Writes are atomic (`.<name>.tmp` + `os.replace`). `finish` is idempotent.
   explicit `--upstream-api-key` overrides a forwarded `Authorization`.
 * The proxy sets `X-SMG-Routing-Key` and `X-Session-ID` on every upstream request
   (including `/v1/models`) to a **fresh routing key generated at service launch**
-  (`rollout-<hex>`). Client-supplied values are replaced; the key is logged and
-  returned by `/rollout/status` and `/rollout/finish`.
+  (`rollout-<hex>`). `--routing-key` overrides the value, `--routing-headers`
+  overrides the header names, and `--no-routing` disables the headers entirely.
+  Client-supplied values for configured routing headers are replaced; the key is
+  logged and returned by `/rollout/status` and `/rollout/finish`.
 * **Chat-Completions** requests are forwarded untouched except `stream` is forced
   to `false` (and `stream_options` dropped), so the complete reply is captured;
   if the client asked for streaming, the reply is re-rendered as SSE afterwards.

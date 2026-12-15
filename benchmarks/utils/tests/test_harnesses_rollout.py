@@ -37,6 +37,16 @@ from benchmarks.utils.harnesses.rollout import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _clean_routing_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in (
+        "OH_ROUTING_KEY_ENABLED",
+        "OH_ROUTING_KEY_PREFIX",
+        "OH_ROUTING_KEY_HEADERS",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+
 def make_config(tmp_path: Path, **overrides: Any) -> RolloutManagerConfig:
     defaults: dict[str, Any] = dict(
         upstream_base_url="http://127.0.0.1:9999/v1",
@@ -134,6 +144,70 @@ def test_command_forwards_client_logging(tmp_path: Path) -> None:
     index = argv.index("--log-client-max-chars")
     assert argv[index + 1] == "7000"
     assert "--log-client-requests" not in rollout_manager_command(make_config(tmp_path))
+
+
+def test_command_forwards_routing_key_and_headers(tmp_path: Path) -> None:
+    argv = rollout_manager_command(
+        make_config(
+            tmp_path,
+            routing_enabled=True,
+            routing_key="rollout-fixed",
+            routing_headers=("X-SMG-Routing-Key", "X-Session-ID", "X-Custom"),
+        )
+    )
+
+    assert argv[argv.index("--routing-key") + 1] == "rollout-fixed"
+    assert argv[argv.index("--routing-headers") + 1] == (
+        "X-SMG-Routing-Key,X-Session-ID,X-Custom"
+    )
+    assert "--no-routing" not in argv
+
+
+def test_command_disables_routing(tmp_path: Path) -> None:
+    argv = rollout_manager_command(
+        make_config(
+            tmp_path,
+            routing_enabled=False,
+            routing_key=None,
+            routing_headers=(),
+        )
+    )
+
+    assert "--no-routing" in argv
+    assert "--routing-key" not in argv
+    assert "--routing-headers" not in argv
+
+
+def test_config_routing_defaults_are_enabled(tmp_path: Path) -> None:
+    config = make_config(tmp_path)
+
+    assert config.routing_enabled is True
+    assert config.routing_key is not None
+    assert config.routing_key.startswith("rollout-")
+    assert config.routing_headers == ("X-SMG-Routing-Key", "X-Session-ID")
+
+
+def test_config_routing_follows_env(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("OH_ROUTING_KEY_PREFIX", "eval-")
+    monkeypatch.setenv("OH_ROUTING_KEY_HEADERS", "X-Custom")
+    config = make_config(tmp_path)
+
+    assert config.routing_key is not None
+    assert config.routing_key.startswith("eval-")
+    assert config.routing_headers == (
+        "X-SMG-Routing-Key",
+        "X-Session-ID",
+        "X-Custom",
+    )
+
+
+def test_config_routing_disabled_by_env(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("OH_ROUTING_KEY_ENABLED", "0")
+
+    config = make_config(tmp_path)
+    assert config.routing_enabled is False
+    assert config.routing_key is None
+    assert "--no-routing" in rollout_manager_command(config)
 
 
 def test_normalize_upstream_base_url() -> None:

@@ -29,6 +29,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TypeGuard
 
+from benchmarks.utils.routing_key import (
+    maybe_generate_routing_key,
+    routing_key_enabled,
+    routing_key_headers,
+)
 from openhands.sdk.llm import Metrics
 from openhands.sdk.llm.utils.metrics import TokenUsage
 
@@ -80,6 +85,11 @@ class RolloutManagerConfig:
     metadata: dict[str, Any] = field(default_factory=dict)
     exclude_request_classes: str = "auxiliary"
     request_params: dict[str, Any] = field(default_factory=dict)
+    # Backend routing key/headers. Defaults come from the shared routing-key
+    # configuration (enabled by default, prefix/extra headers via env vars).
+    routing_key: str | None = field(default_factory=maybe_generate_routing_key)
+    routing_headers: tuple[str, ...] = field(default_factory=routing_key_headers)
+    routing_enabled: bool = field(default_factory=routing_key_enabled)
     log_upstream_requests: str = "off"
     log_upstream_max_chars: int = 20000
     log_client_requests: str = "off"
@@ -142,6 +152,12 @@ def rollout_manager_command(config: RolloutManagerConfig) -> list[str]:
                 json.dumps(config.request_params, sort_keys=True),
             ]
         )
+    if config.routing_enabled and config.routing_headers:
+        if config.routing_key:
+            argv.extend(["--routing-key", config.routing_key])
+        argv.extend(["--routing-headers", ",".join(config.routing_headers)])
+    else:
+        argv.append("--no-routing")
     if config.log_upstream_requests != "off":
         argv.extend(
             [

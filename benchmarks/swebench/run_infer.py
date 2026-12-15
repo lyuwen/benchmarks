@@ -1,7 +1,6 @@
 import json
 import os
 import shlex
-import uuid
 from pathlib import Path
 from typing import List
 
@@ -645,12 +644,6 @@ def main(
     assert isinstance(llm_config, dict), (
         f"LLM config {llm_config_path} must resolve to a JSON object"
     )
-    # Extra header for sglang rounting - testing
-    litellm_params = llm_config.get("litellm_params", {})
-    extra_headers = litellm_params.get("extra_headers", {})
-    extra_headers["X-SMG-Routing-Key"] = str(uuid.uuid4())
-    litellm_params["extra_headers"] = extra_headers
-    llm_config["litellm_params"] = litellm_params
     llm = LLM.model_validate(llm_config)
     # llm = LLM.model_validate_json(llm_config)
     logger.info("Using LLM config: %s", llm.model_dump_json(indent=2))

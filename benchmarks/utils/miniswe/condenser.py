@@ -509,15 +509,17 @@ def build_litellm_summarizer(
     *,
     llm: Any,
     timeout: int | None = None,
+    rollout_key: str | None = None,
 ) -> SummaryFn:
     """Build a summarizer that calls the configured LLM through LiteLLM.
 
     The call reuses the agent LLM's request kwargs (extra body/headers,
-    reasoning/proxy options) but deliberately sends no tools.
+    reasoning/proxy options) but deliberately sends no tools. ``rollout_key``
+    keeps the summarizer's routing headers on the same key as the rollout.
     """
     from benchmarks.utils.miniswe.model import litellm_model_kwargs
 
-    kwargs = litellm_model_kwargs(llm=llm, timeout=timeout)
+    kwargs = litellm_model_kwargs(llm=llm, rollout_key=rollout_key, timeout=timeout)
     kwargs.pop("tools", None)
     kwargs.pop("tool_choice", None)
     model_name = llm.model

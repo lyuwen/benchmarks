@@ -65,6 +65,7 @@ from benchmarks.utils.harnesses.workspace import (
 )
 from benchmarks.utils.models import EvalInstance
 from benchmarks.utils.patch_utils import remove_files_from_patch
+from benchmarks.utils.routing_key import maybe_generate_routing_key
 from openhands.sdk.llm import LLM, Metrics
 from openhands.workspace.docker.network_policy import (
     AllowedEndpoint,
@@ -648,12 +649,20 @@ def prepare_rollout_manager(
     output_dir: str,
     config: HarnessConfig,
     llm: LLM,
+    routing_key: str | None = None,
 ) -> tuple[RolloutManager, str]:
     """Start one capture proxy before the restricted task container exists.
+
+    ``routing_key`` is the current rollout's routing key when the caller already
+    generated one (the evaluation worker does this per attempt); when omitted, a
+    fresh key is generated unless routing keys are disabled via
+    ``OH_ROUTING_KEY_ENABLED``.
 
     Returns ``(manager, host)``. The caller must stop the manager if it cannot
     finish starting the workspace.
     """
+    if routing_key is None:
+        routing_key = maybe_generate_routing_key()
     upstream_url, upstream_api_key, upstream_model, _harness_model = (
         upstream_credentials(llm, config)
     )
@@ -683,6 +692,7 @@ def prepare_rollout_manager(
             },
             exclude_request_classes=config.exclude_request_classes,
             request_params=config.request_params,
+            routing_key=routing_key,
             log_upstream_requests=config.rollout_log_upstream,
             log_upstream_max_chars=config.rollout_log_upstream_max_chars,
             log_client_requests=config.rollout_log_client_requests,

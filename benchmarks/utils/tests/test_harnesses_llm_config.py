@@ -18,6 +18,16 @@ from benchmarks.utils.harnesses.llm_config import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _clean_routing_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in (
+        "OH_ROUTING_KEY_ENABLED",
+        "OH_ROUTING_KEY_PREFIX",
+        "OH_ROUTING_KEY_HEADERS",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+
 def write_config(tmp_path: Path, config: dict[str, Any]) -> SimpleNamespace:
     path = tmp_path / "llm.json"
     path.write_text(json.dumps(config))
@@ -45,6 +55,59 @@ def test_load_llm_config_forwards_non_transport_headers(tmp_path: Path) -> None:
     assert llm.model == "litellm_proxy/anthropic/claude-sonnet-4"
     assert headers == {"anthropic-beta": "interleaved-thinking-2025-05-14"}
     assert request_params == {}
+
+
+def test_load_llm_config_strips_configured_custom_routing_headers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OH_ROUTING_KEY_HEADERS", "X-Custom-Route")
+    args = write_config(
+        tmp_path,
+        {
+            "model": "litellm_proxy/anthropic/claude-sonnet-4",
+            "base_url": "http://127.0.0.1:9999",
+            "api_key": "secret",
+            "litellm_params": {
+                "extra_headers": {
+                    "anthropic-beta": "flag",
+                    "X-Custom-Route": "client-key",
+                    "X-Other": "kept",
+                }
+            },
+        },
+    )
+
+    llm, headers, _ = load_llm_config(cast(Any, args))
+
+    assert llm.model == "litellm_proxy/anthropic/claude-sonnet-4"
+    assert headers == {"anthropic-beta": "flag", "X-Other": "kept"}
+
+
+def test_load_llm_config_forwards_static_routing_headers_when_disabled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OH_ROUTING_KEY_ENABLED", "0")
+    args = write_config(
+        tmp_path,
+        {
+            "model": "litellm_proxy/anthropic/claude-sonnet-4",
+            "base_url": "http://127.0.0.1:9999",
+            "api_key": "secret",
+            "litellm_params": {
+                "extra_headers": {
+                    "X-SMG-Routing-Key": "static-key",
+                    "X-Session-ID": "static-session",
+                }
+            },
+        },
+    )
+
+    _, headers, _ = load_llm_config(cast(Any, args))
+
+    assert headers == {
+        "X-SMG-Routing-Key": "static-key",
+        "X-Session-ID": "static-session",
+    }
 
 
 def test_load_llm_config_missing_file(tmp_path: Path) -> None:
