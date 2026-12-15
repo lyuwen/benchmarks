@@ -264,6 +264,11 @@ container and the proxy runs next to the local Docker daemon.
 | `--harness-version` | per harness | Pinned release (`2.1.331` Claude Code, `0.177.4` Codex CLI, `1.10.0` Pi, `0.2.2rc2` DeepSeek Harness runtime) |
 | `--harness-platform` | host auto-detect | Claude Code: `linux-x64`, `linux-arm64`, `linux-x64-musl`, `linux-arm64-musl`; Codex CLI, Pi and DeepSeek Harness: `linux-x64`, `linux-arm64` (glibc; Codex binaries are static musl) |
 | `--harness-cache-dir` | `~/.cache/openhands-benchmarks/harness-dist` | Host cache for the portable distribution |
+| `--harness-memory-file` | unset | Local file installed as the harness memory file (`CLAUDE.md`/`AGENTS.md`) inside the task container |
+| `--harness-memory-render` | `auto` | Render the memory file as a Jinja template with task context (`auto`/`on`/`off`) |
+| `--harness-memory-target` | `home` | Where the memory file goes: harness home/config dir, repository root, or both |
+| `--harness-workflow-in-memory` | off | Move the task's multi-phase workflow into the harness memory file and use the lean prompt |
+| `--harness-workflow-style` | `default` | Workflow memory style: `default` (phases only) or `subagents` (phases + subagent/goal nudge) |
 | `--harness-install-dir` | `/opt/harness` | Where the distribution payload is exposed inside the task container |
 | `--harness-dist-mode` | `copy` | `copy` (`docker cp` the payload) or `mount` (bind-mount the cache; faster for large local runs) |
 | `--harness-context-window` | `200000` | Real context window of the served model, reported to the harness (`0`: harness default) |
@@ -339,6 +344,40 @@ Override or extend on the command line:
 
 The proxy side lives in the vendored `vendor/rollout-manager` package (pinned
 upstream snapshot + the `--request-params` overlay; see its `VENDORED.md`).
+
+### Harness memory files and workflow-in-memory
+
+`--harness-memory-file PATH` optionally installs a local file as the harness
+memory file (`CLAUDE.md` for Claude Code, `AGENTS.md` for Codex, Pi and DeepSeek
+Harness). It is rendered as a Jinja template with the task context (instance
+data, `repo_path`, `base_commit`, ...) by default; `--harness-memory-target`
+chooses the harness home/config dir, the repository root, or both. Project-root
+files are restored after the run so they never leak into the candidate patch.
+
+`--harness-workflow-in-memory` is a convenience mode available on every harness
+entry point: it puts the task's multi-phase workflow into that memory file and
+switches the user instruction to a lean prompt. Each prompt-template task ships
+`harness-default-memory.j2` (lean prompt), `workflow.md` (default phases) and
+`workflow-subagents.md` (phases plus a small subagent/goal-driven nudge under
+`<development-style>`). `--harness-workflow-style {default,subagents}` selects
+the workflow memory variant and requires `--harness-workflow-in-memory`. Pass
+`--harness-memory-file` explicitly to override the bundled workflow file; pass a
+custom `--prompt-path` to keep a custom prompt.
+
+```bash
+# Put the workflow in CLAUDE.md/AGENTS.md and send the lean prompt
+uv run swebench-infer-harnesses .llm_config/model.json \
+  --harness claude-code --harness-workflow-in-memory
+
+# Add the subagent/goal-driven nudge to the workflow memory
+uv run scaleswe-infer-harnesses .llm_config/model.json \
+  --harness deepseek-harness --harness-workflow-in-memory \
+  --harness-workflow-style subagents
+```
+
+Harbor tasks carry their own `instruction.md` and have no prompt template; on
+`harbor-infer-harnesses` the flag installs the bundled generic workflow into the
+harness memory file and leaves the task instruction unchanged.
 
 ### Permission modes, auto mode and auxiliary traffic
 

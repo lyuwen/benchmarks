@@ -44,6 +44,7 @@ from benchmarks.utils.harnesses import (
     HarnessConfig,
     HarnessRunRequest,
     add_harness_args,
+    configure_harness_workflow_in_memory,
     ensure_distribution,
     publish_canonical_histories,
     run_harness_instance,
@@ -260,6 +261,9 @@ def main() -> None:
     add_judge_args(parser, default_judge="scaleswe")
     add_harness_args(parser)
     args = parser.parse_args()
+    configure_harness_workflow_in_memory(
+        parser, args, prompt_dir=prompt_dir, default_prompt_path=default_prompt_path
+    )
     validate_harness_args(parser, args)
 
     llm, harness_config = build_harness_config(args)

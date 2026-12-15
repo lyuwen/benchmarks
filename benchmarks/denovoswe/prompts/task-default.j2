@@ -1,0 +1,43 @@
+I need you to implement a software repository from scratch based on a strict architectural specification.
+
+### 1. Context & Environment
+* **Workspace Directory**: `{{ instance.repo_path }}`
+* **Current File Structure**: The workspace has been source-cleaned — most repo files are gone. Discover the remaining layout yourself with **one** command, e.g. `find {{ instance.repo_path }} -maxdepth 4 -type f -not -path '*/.git/*' | sort | head -60`. Do NOT spend multiple turns re-listing the same paths. Re-list only after you have created new files yourself.
+
+<DO_NOT_MODIFY>
+The following files are off-limits and will be reverted/ignored by the evaluator — do not read, edit, create, or delete them:
+* **`README.md`** — this file holds the spec, and the FULL spec text is already inlined below in this prompt. Do not `cat` it (you already have it) and do not modify it.
+* **`tests/`, `test_*.py`, `*_test.py`, `*_tests.py`, `conftest.py`** — the evaluator nukes all test files in the workspace before scoring and re-applies the original test patch. Any test edits you make are discarded; if your "fix" required editing a test, your implementation is wrong.
+* **`.gitignore`** — runner-managed; do not touch.
+* **Hidden runner-helper files** (`.subdoc_partial_clean.*`, `.clean.sh`, etc.) — runtime artefacts; do not touch.
+
+Edits MUST land inside the real package directory (`<pkg>/...`) — not `tests/`, not `README.md`.
+</DO_NOT_MODIFY>
+* **Installation Status**: The original package has been **uninstalled** by the source-cleaning step. You will re-install it with `pip install -e .` after writing the code (Phase 3, Step 1). Changes inside the package directory (name determined in Phase 1, Step 1) take effect immediately once the editable install succeeds.
+
+### 2. Environment & Dependency Management
+The repository will be installed and evaluated using `pip install -e .`. You must manage dependencies strictly via `setup.py`.
+
+<CURRENT_ENVIRONMENT>
+The following packages are **ALREADY INSTALLED** in the environment. You can use them directly without reinstalling:
+```text
+{{ instance.installed_packages or "(pip freeze was unavailable; assume only common build/test tooling is installed)" }}
+```
+*(Note: Do not assume any other packages exist unless listed above.)*
+</CURRENT_ENVIRONMENT>
+
+<DEPENDENCY_RULES>
+1. **Setup.py is King**: You MUST list all necessary runtime dependencies in `setup.py`.
+2. **Avoid Redundancy**: If a package is already in **<CURRENT_ENVIRONMENT>**, do **NOT** add it to `setup.py` unless you absolutely need a different version than the one installed. This prevents network timeouts and conflicts in the evaluation environment.
+3. **Pin New Dependencies**: If you need a package that is **NOT** in the list above, you **MUST** add it to `setup.py` and **explicitly pin the version**.
+4. **Ignore requirements.txt**: Do not create or update `requirements.txt`. Only modify `setup.py`.
+</DEPENDENCY_RULES>
+
+### 3. The Specification (`README.md`)
+This document is the **Absolute Authority** for the **Architecture, Public API, and Logic**. You must implement the repository exactly as described here.
+```markdown
+{{ instance.document }}
+```
+
+---
+

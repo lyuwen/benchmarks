@@ -143,6 +143,11 @@ uv run swerebenchv2-infer-harnesses .llm_config/model.json --harness claude-code
 See [docs/harnesses.md](docs/harnesses.md) for the full harness/protocol,
 distribution and configuration reference.
 
+All harness entry points accept `--harness-workflow-in-memory` (optionally with
+`--harness-workflow-style {default,subagents}`) to move the task workflow into
+the harness memory file and send the lean user prompt; see
+[harness memory and workflow-in-memory](docs/harnesses.md#harness-memory-files-and-workflow-in-memory).
+
 Pre-download the pinned harness distribution ahead of a run with
 `uv run harness-prepare` (or seed it offline from an existing binary with
 `--binary`; set `HARNESS_DIST_CACHE_DIR` to share the cache across nodes over

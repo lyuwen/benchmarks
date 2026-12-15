@@ -20,6 +20,7 @@ package holds the task-independent plumbing:
 - :mod:`benchmarks.utils.harnesses.pi` -- the Pi harness
 - :mod:`benchmarks.utils.harnesses.base` -- shared run types and the harness registry
 - :mod:`benchmarks.utils.harnesses.runner` -- per-instance pipeline
+- :mod:`benchmarks.utils.harnesses.workflow` -- workflow-in-memory prompt/memory setup
 """
 
 from benchmarks.utils.harnesses.config import (
@@ -55,6 +56,9 @@ from benchmarks.utils.harnesses.runner import (
     publish_canonical_histories,
     run_harness_instance,
 )
+from benchmarks.utils.harnesses.workflow import (
+    configure_harness_workflow_in_memory,
+)
 from benchmarks.utils.harnesses.workspace import (
     CommandResult,
     DockerContainerWorkspace,
@@ -83,6 +87,7 @@ __all__ = [
     "WorkspaceError",
     "add_harness_args",
     "build_metrics",
+    "configure_harness_workflow_in_memory",
     "ensure_distribution",
     "harness_config_from_args",
     "load_rollout_export",

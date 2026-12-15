@@ -44,6 +44,7 @@ from benchmarks.utils.evaluation_utils import (
 from benchmarks.utils.harnesses import (
     HarnessConfig,
     add_harness_args,
+    configure_harness_workflow_in_memory,
     ensure_distribution,
     validate_harness_args,
 )
@@ -306,6 +307,9 @@ def build_harbor_harness_parser():
 def main() -> None:
     parser = build_harbor_harness_parser()
     args = parser.parse_args()
+    configure_harness_workflow_in_memory(
+        parser, args, prompt_dir=(Path(__file__).parent / "prompts").resolve()
+    )
     if (
         args.use_legacy_tools
         or args.smart_fake_user

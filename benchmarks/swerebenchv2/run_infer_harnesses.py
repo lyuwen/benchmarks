@@ -39,6 +39,7 @@ from benchmarks.utils.harnesses import (
     HarnessConfig,
     HarnessRunRequest,
     add_harness_args,
+    configure_harness_workflow_in_memory,
     ensure_distribution,
     publish_canonical_histories,
     run_harness_instance,
@@ -220,18 +221,6 @@ def main() -> None:
     assert default_prompt_path.exists(), (
         f"Default harness prompt {default_prompt_path} not found"
     )
-    memory_prompt_path = prompt_dir / "harness-default-memory.j2"
-    workflow_memory_path = prompt_dir / "workflow.md"
-    subagents_workflow_memory_path = prompt_dir / "workflow-subagents.md"
-    assert memory_prompt_path.exists(), (
-        f"Memory-mode harness prompt {memory_prompt_path} not found"
-    )
-    assert workflow_memory_path.exists(), (
-        f"Workflow memory file {workflow_memory_path} not found"
-    )
-    assert subagents_workflow_memory_path.exists(), (
-        f"Subagent workflow memory file {subagents_workflow_memory_path} not found"
-    )
     choices = [str(path) for path in prompt_dir.glob("*.j2")]
 
     parser = get_parser()
@@ -255,46 +244,12 @@ def main() -> None:
             "the last '/' in the dataset image_name, e.g. 'myregistry.com/myorg'."
         ),
     )
-    parser.add_argument(
-        "--harness-workflow-style",
-        choices=["default", "subagents"],
-        default="default",
-        help=(
-            "Workflow style for --harness-workflow-in-memory: 'default' omits "
-            "the subagent/goal-driven nudge; 'subagents' uses "
-            "workflow-subagents.md (nudge + the same workflow phases)."
-        ),
-    )
-    parser.add_argument(
-        "--harness-workflow-in-memory",
-        action="store_true",
-        help=(
-            "Opt-in: put this benchmark's multi-phase workflow into the "
-            "harness memory file (CLAUDE.md/AGENTS.md) instead of the user "
-            "instruction, and use the lean harness prompt. The default prompt "
-            "and instruction remain unchanged unless this switch is passed."
-        ),
-    )
     add_judge_args(parser, default_judge="swerebenchv2")
     add_harness_args(parser)
     args = parser.parse_args()
-    if args.harness_workflow_in_memory:
-        if args.prompt_path == str(default_prompt_path):
-            args.prompt_path = str(memory_prompt_path)
-        if not args.harness_memory_file:
-            args.harness_memory_file = str(
-                subagents_workflow_memory_path
-                if args.harness_workflow_style == "subagents"
-                else workflow_memory_path
-            )
-        logger.info(
-            "Workflow-in-memory enabled: prompt=%s memory_file=%s target=%s",
-            args.prompt_path,
-            args.harness_memory_file,
-            args.harness_memory_target,
-        )
-    if args.harness_workflow_style != "default" and not args.harness_workflow_in_memory:
-        parser.error("--harness-workflow-style requires --harness-workflow-in-memory")
+    configure_harness_workflow_in_memory(
+        parser, args, prompt_dir=prompt_dir, default_prompt_path=default_prompt_path
+    )
     validate_harness_args(parser, args)
 
     llm, harness_config = build_harness_config(args)

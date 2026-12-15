@@ -20,6 +20,11 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from benchmarks.utils.harnesses.workflow import (
+    add_harness_workflow_args,
+    validate_harness_workflow_args,
+)
+
 
 DEFAULT_HARNESS = "claude-code"
 
@@ -500,6 +505,7 @@ def add_harness_args(parser: ArgumentParser) -> None:
             "restored after the run."
         ),
     )
+    add_harness_workflow_args(group)
     group.add_argument(
         "--harness-install-dir",
         type=str,
@@ -959,6 +965,7 @@ def validate_harness_args(parser: ArgumentParser, args: Any) -> None:
                 "--request-param max_tokens=<n> (the proxy forces it onto the "
                 "upstream requests)"
             )
+    validate_harness_workflow_args(parser, args)
     memory_file = getattr(args, "harness_memory_file", None)
     if memory_file and not os.path.isfile(memory_file):
         parser.error(f"--harness-memory-file does not exist: {memory_file}")
