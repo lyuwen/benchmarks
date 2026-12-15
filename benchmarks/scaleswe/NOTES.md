@@ -59,3 +59,13 @@ The Scale-SWE harness is adapted from SWE-bench with these changes:
 - `benchmarks/swesmith/run_infer.py`: uses dataset image field directly, but still follows SWE-bench repo-copy setup.
 - `benchmarks/swerebench-leaderboard/run_infer.py`: similar to swesmith, but more minimal (no legacy tools or dev SDK binds).
 - `benchmarks/scaleswe/run_infer.py`: closest to SWE-bench structure, but uses Scale-SWE's own `image_url`, `workdir`, and `pre_commands` model.
+
+## Blackbox harness entry point
+
+`benchmarks/scaleswe/run_infer_harnesses.py` runs an external agent CLI (Claude
+Code / DeepSeek Harness) *inside* the Scale-SWE task image instead of driving
+the OpenHands agent server. It reuses the inference path's image resolution
+(`image_url` + `--docker-image-prefix`) and checkout preparation
+(`pre_commands`, `parent_commit`), then delegates the per-instance loop to
+`benchmarks/utils/harnesses/runner.py` for rollout-manager capture and patch
+extraction. Entry point: `uv run scaleswe-infer-harnesses`.
