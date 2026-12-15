@@ -150,17 +150,20 @@ def prepare_cleaned_workspace(
     # 3. Re-inject the specification as README.md and fold it into the baseline
     #    commit.  Without the amend the agent's patch would carry the whole
     #    document as an addition and the evaluator would see it as their work.
+    #    The amend also stages the clean.sh removal: clean.sh is still on disk
+    #    when it re-initialises git, so it would otherwise remain tracked in
+    #    the baseline and its deletion would leak into every agent patch.
     document = str(instance_data.get("document") or "")
     if document:
         io.write(document.encode("utf-8"), f"{repo_path}README.md")
-        _run_or_raise(
-            io,
-            "git add README.md && "
-            "git commit --amend --no-edit --allow-empty 2>/dev/null || true",
-            cwd=repo_path,
-            timeout=60,
-            what="fold README into baseline commit",
-        )
+    _run_or_raise(
+        io,
+        "git add -A && git commit --amend --no-edit --allow-empty 2>/dev/null || true",
+        cwd=repo_path,
+        timeout=60,
+        what="fold README/clean.sh into baseline commit",
+    )
+    if document:
         logger.info("Uploaded README.md spec for %s", instance_id)
 
     # 4. Record the installed environment for the prompt.  ``pip freeze`` runs

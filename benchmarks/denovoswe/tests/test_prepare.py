@@ -66,7 +66,9 @@ def test_prepare_cleans_workspace_and_records_base_commit() -> None:
     assert commands[0] == "git config --global --add safe.directory '*'"
     assert commands[1] == "git checkout -f abc123"
     assert commands[2] == "bash /workspace/repo/clean.sh /workspace/repo/"
-    assert any(command.startswith("git add README.md") for command in commands)
+    assert any(
+        command.startswith("git add -A && git commit --amend") for command in commands
+    )
     assert "git rev-parse HEAD" in commands
     assert commands[-1].startswith("git --no-pager log")
     assert any(command.startswith("pip freeze") for command in commands)
