@@ -14,6 +14,7 @@ from benchmarks.harbor.run_infer_harnesses import (
     HarborHarnessEvaluation,
     build_harbor_harness_parser,
 )
+from benchmarks.harbor.task import HarborTaskError
 from benchmarks.harbor.tests.conftest import write_task
 from benchmarks.utils.harnesses import HarnessConfig
 from benchmarks.utils.models import EvalInstance, EvalMetadata
@@ -38,7 +39,12 @@ def _metadata(output_dir: Path) -> EvalMetadata:
     )
 
 
-def _harness_evaluation(tmp_path: Path, tasks_path: Path) -> HarborHarnessEvaluation:
+def _harness_evaluation(
+    tmp_path: Path,
+    tasks_path: Path,
+    *,
+    synthetic_git_baseline: bool = False,
+) -> HarborHarnessEvaluation:
     return HarborHarnessEvaluation(
         metadata=_metadata(tmp_path / "run"),
         num_workers=1,
@@ -54,6 +60,7 @@ def _harness_evaluation(tmp_path: Path, tasks_path: Path) -> HarborHarnessEvalua
         harness_config=HarnessConfig(
             name="claude-code", cache_dir=str(tmp_path / "harness-cache")
         ),
+        harness_synthetic_git_baseline=synthetic_git_baseline,
     )
 
 
@@ -66,6 +73,14 @@ def _base_commit_task_toml(agent_network: str = "public") -> str:
         f'network_mode = "{agent_network}"\n\n'
         "[environment]\n"
         'docker_image = "img"\n'
+    )
+
+
+def _gitless_task_toml() -> str:
+    return (
+        'schema_version = "1.3"\n\n'
+        '[agent]\nnetwork_mode = "public"\n\n'
+        '[environment]\ndocker_image = "img"\n'
     )
 
 
@@ -101,10 +116,14 @@ def test_harness_preflight_accepts_missing_base_commit(tmp_path: Path) -> None:
     evaluator._validate_task_capabilities()
 
 
-def _phase_inputs(tmp_path: Path, task_toml: str):
+def _phase_inputs(
+    tmp_path: Path, task_toml: str, *, synthetic_git_baseline: bool = False
+):
     dataset = tmp_path / "dataset"
     write_task(dataset, "task-a", task_toml=task_toml)
-    evaluator = _harness_evaluation(tmp_path, dataset)
+    evaluator = _harness_evaluation(
+        tmp_path, dataset, synthetic_git_baseline=synthetic_git_baseline
+    )
     evaluator.prepare_instances()
     task = evaluator._task_set.tasks[0]  # type: ignore[union-attr]
     instance = EvalInstance(id=task.id, data=task.to_instance_data())
@@ -231,6 +250,19 @@ def test_harness_parser_has_harness_args() -> None:
     assert args.harness == "deepseek-harness"
     assert args.tasks_path == "/tmp/tasks"
     assert args.workspace == "docker"
+    assert args.harness_synthetic_git_baseline is False
+
+    args = parser.parse_args(
+        [
+            "cfg.json",
+            "--tasks-path",
+            "/tmp/tasks",
+            "--harness",
+            "deepseek-harness",
+            "--harness-synthetic-git-baseline",
+        ]
+    )
+    assert args.harness_synthetic_git_baseline is True
 
 
 def test_harness_network_hook_returns_manager_endpoint_and_cleans_up(
@@ -580,3 +612,116 @@ def test_harness_agent_phase_resolves_runtime_base_commit(
     assert phase.status == "completed"
     assert captured["base_commit"] == "abc123"
     assert captured["repo_path"] == "/app"
+
+
+def test_harness_agent_phase_synthesizes_git_baseline_with_flag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import benchmarks.harbor.run_infer_harnesses as module
+
+    evaluator, task, instance, workspace = _phase_inputs(
+        tmp_path, _gitless_task_toml(), synthetic_git_baseline=True
+    )
+    assert task_base_commit(task) is None
+    commands: list[str] = []
+    cwds: list[str | None] = []
+
+    def fake_execute(command, **kwargs):
+        commands.append(command)
+        cwds.append(kwargs.get("cwd"))
+        if "--show-toplevel" in command:
+            return SimpleNamespace(
+                exit_code=1, stdout="", stderr="fatal: not a git repository"
+            )
+        return SimpleNamespace(exit_code=0, stdout="deadbeefcafe\n", stderr="")
+
+    workspace.execute_command = fake_execute
+    captured: dict[str, Any] = {}
+
+    def fake_run(request, **kwargs):
+        captured["base_commit"] = request.base_commit
+        captured["repo_path"] = request.repo_path
+        return _fake_result(
+            run={"exit_code": 0, "timed_out": False, "duration_seconds": 1.0}
+        )
+
+    monkeypatch.setattr(module, "run_harness_instance", fake_run)
+    monkeypatch.setattr(
+        module.DockerContainerWorkspace,
+        "attach",
+        staticmethod(lambda **kwargs: SimpleNamespace(host_alias="172.17.0.1")),
+    )
+
+    phase = evaluator._run_agent_phase(
+        task, cast(RemoteWorkspace, workspace), instance, "/tmp/trial"
+    )
+    assert phase.status == "completed"
+    assert captured["base_commit"] == "deadbeefcafe"
+    assert captured["repo_path"] == "/app"
+    synthesis = [
+        index for index, command in enumerate(commands) if "git init" in command
+    ]
+    assert len(synthesis) == 1
+    assert "git add -A" in commands[synthesis[0]]
+    assert cwds[synthesis[0]] == "/app"
+
+
+def test_harness_agent_phase_gitless_error_hints_synthetic_flag(
+    tmp_path: Path,
+) -> None:
+    evaluator, task, instance, workspace = _phase_inputs(tmp_path, _gitless_task_toml())
+
+    def fake_execute(command, **kwargs):
+        return SimpleNamespace(
+            exit_code=1, stdout="", stderr="fatal: not a git repository"
+        )
+
+    workspace.execute_command = fake_execute
+    with pytest.raises(HarborTaskError, match="--harness-synthetic-git-baseline"):
+        evaluator._run_agent_phase(
+            task, cast(RemoteWorkspace, workspace), instance, "/tmp/trial"
+        )
+
+
+def test_harness_synthetic_git_baseline_failure_is_reported(
+    tmp_path: Path,
+) -> None:
+    evaluator, task, instance, workspace = _phase_inputs(
+        tmp_path, _gitless_task_toml(), synthetic_git_baseline=True
+    )
+
+    def fake_execute(command, **kwargs):
+        if "--show-toplevel" in command:
+            return SimpleNamespace(exit_code=1, stdout="", stderr="")
+        return SimpleNamespace(
+            exit_code=1, stdout="", stderr="fatal: could not create commit"
+        )
+
+    workspace.execute_command = fake_execute
+    with pytest.raises(HarborTaskError, match="creating a synthetic baseline"):
+        evaluator._run_agent_phase(
+            task, cast(RemoteWorkspace, workspace), instance, "/tmp/trial"
+        )
+
+
+def test_harness_synthetic_git_baseline_refuses_filesystem_root(
+    tmp_path: Path,
+) -> None:
+    evaluator, task, instance, workspace = _phase_inputs(
+        tmp_path, _gitless_task_toml(), synthetic_git_baseline=True
+    )
+    evaluator._trial_settings[instance.id]["workdir"] = "/"
+    commands: list[str] = []
+
+    def fake_execute(command, **kwargs):
+        commands.append(command)
+        return SimpleNamespace(exit_code=1, stdout="", stderr="")
+
+    workspace.execute_command = fake_execute
+    with pytest.raises(
+        HarborTaskError, match="refusing to create a synthetic baseline"
+    ):
+        evaluator._run_agent_phase(
+            task, cast(RemoteWorkspace, workspace), instance, "/tmp/trial"
+        )
+    assert all("git init" not in command for command in commands)

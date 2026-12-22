@@ -328,8 +328,14 @@ uv run harbor-infer-harnesses .llm_config/model.json \
 # --harness deepseek-harness is the other supported implementation
 ```
 
-Constraints: the task must declare `[metadata].base_commit_hash` (SWE-style git
-baseline used to reset the checkout and extract a patch). Non-public agent
+Constraints: the task needs a git baseline to reset the checkout and extract a
+patch. It uses `[metadata].base_commit_hash` when declared; otherwise it
+resolves `HEAD` from a readable git repository at the image working directory,
+`/app`, or `/testbed`. For gitless task images, pass
+`--harness-synthetic-git-baseline` to create a single-commit repository of the
+image's current working tree before the harness starts: the commit contains no
+upstream history, so fix commits are not exposed to the agent, and the shared
+verifier still grades the live container in place. Non-public agent
 network modes are supported: the host-side rollout manager is started before
 the restricted task container, and its exact IPv4 address/TCP port is added to
 the task policy as `infrastructure_endpoints` (the provider's upstream
