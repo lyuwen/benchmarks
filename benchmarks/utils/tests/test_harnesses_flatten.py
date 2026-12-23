@@ -128,6 +128,118 @@ def make_history(*, excluded: bool = False, extra_tools: bool = False) -> dict:
     }
 
 
+def make_retry_history() -> dict:
+    history = make_history()
+    dead_reply = {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [
+            {
+                "id": "call_dead",
+                "type": "function",
+                "function": {"name": "Bash", "arguments": '{"command": "bad"}'},
+            }
+        ],
+    }
+    dead_only_reply = {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [
+            {
+                "id": "call_dead_2",
+                "type": "function",
+                "function": {"name": "Bash", "arguments": '{"command": "worse"}'},
+            }
+        ],
+    }
+    accepted_reply = {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [
+            {
+                "id": "call_2",
+                "type": "function",
+                "function": {"name": "Bash", "arguments": '{"command": "pytest"}'},
+            }
+        ],
+    }
+    tool_result_2 = {"role": "tool", "tool_call_id": "call_2", "content": "ok"}
+    dead_leaf = {
+        "trajectory_id": "s:dead",
+        "trajectory_index": 1,
+        "kind": "conversation",
+        "parent_trajectory_id": "s:1",
+        "branch_message_index": 4,
+        "branch_turn_index": 1,
+        "first_turn_index": 1,
+        "leaf_turn_index": 2,
+        "contains_compaction": False,
+        "exclude_from_training": False,
+        "path_turn_indices": [1, 2],
+        "messages": [
+            SYSTEM,
+            USER,
+            ASSISTANT_1_REPLAYED,
+            TOOL_RESULT,
+            dead_reply,
+        ],
+        "loss_mask": [0, 0, 1, 0, 1],
+        "reasoning_content": [None, None, None, None, None],
+        "tool_sets": [[TOOL]],
+        "turns": [
+            make_turn(1, 2, True),
+            make_turn(2, 4, True),
+        ],
+    }
+    dead_only_leaf = {
+        **dead_leaf,
+        "trajectory_id": "s:dead-only",
+        "trajectory_index": 2,
+        "leaf_turn_index": 3,
+        "path_turn_indices": [3],
+        "messages": [
+            SYSTEM,
+            USER,
+            ASSISTANT_1_REPLAYED,
+            TOOL_RESULT,
+            dead_only_reply,
+        ],
+        "loss_mask": [0, 0, 0, 0, 1],
+        "turns": [make_turn(3, 4, True)],
+    }
+    accepted = {
+        "trajectory_id": "s:accepted",
+        "trajectory_index": 3,
+        "kind": "conversation",
+        "parent_trajectory_id": "s:1",
+        "branch_message_index": 4,
+        "branch_turn_index": 1,
+        "first_turn_index": 1,
+        "leaf_turn_index": 4,
+        "contains_compaction": False,
+        "exclude_from_training": False,
+        "path_turn_indices": [2, 4],
+        "messages": [
+            SYSTEM,
+            USER,
+            ASSISTANT_1_REPLAYED,
+            TOOL_RESULT,
+            accepted_reply,
+            tool_result_2,
+            ASSISTANT_2,
+        ],
+        "loss_mask": [0, 0, 0, 0, 1, 0, 1],
+        "reasoning_content": [None] * 7,
+        "tool_sets": [[TOOL]],
+        "turns": [
+            make_turn(2, 4, True),
+            make_turn(4, 6, True),
+        ],
+    }
+    history["trajectories"] = [dead_leaf, dead_only_leaf, accepted]
+    return history
+
+
 def test_iter_json_documents_handles_jsonl_and_pretty_cat(tmp_path: Path) -> None:
     jsonl = tmp_path / "rows.jsonl"
     jsonl.write_text(json.dumps({"a": 1}) + "\n" + json.dumps({"a": 2}) + "\n")
@@ -175,6 +287,54 @@ def test_flatten_trajectories_mode_has_messages_and_tools() -> None:
     assert first["test_result"]["git_patch"].startswith("diff --git")
     assert first["evaluation"] is True
     assert flatten.validate_record(first) == []
+
+
+def test_flatten_drops_uncommitted_retry_tail() -> None:
+    records = list(flatten.iter_records(iter([make_retry_history()])))
+    assert [record["trajectory_id"] for record in records] == [
+        "s:dead",
+        "s:accepted",
+    ]
+    dead = records[0]
+    assert len(dead["messages"]) == 4
+    assert dead["messages"][-1] == TOOL_RESULT
+    assert dead["loss_mask"] == [0, 0, 1, 0]
+    assert dead["trained_turns"] == [1]
+    assert dead["dropped_uncommitted_tail"] == {
+        "message_index": 4,
+        "role": "assistant",
+    }
+    assert flatten.validate_record(dead) == []
+    assert records[1]["trajectory_id"] == "s:accepted"
+    assert flatten.validate_record(records[1]) == []
+
+
+def test_flatten_can_keep_dead_branches() -> None:
+    records = list(
+        flatten.iter_records(iter([make_retry_history()]), drop_dead_branches=False)
+    )
+    assert [record["trajectory_id"] for record in records] == [
+        "s:dead",
+        "s:dead-only",
+        "s:accepted",
+    ]
+    assert len(records[0]["messages"]) == 5
+    assert records[0]["loss_mask"] == [0, 0, 1, 0, 1]
+
+
+def test_flatten_streamlined_lite_drops_dead_branch_tail() -> None:
+    history = make_retry_history()
+    full = streamline.streamline_history(history)
+    lite = streamline.build_streamlined_lite(full)
+    full_records = list(flatten.iter_records(iter([full])))
+    lite_records = list(flatten.iter_records(iter([lite])))
+    assert len(full_records) == len(lite_records) == 2
+    for full_record, lite_record in zip(full_records, lite_records):
+        assert lite_record["messages"] == full_record["messages"]
+        assert lite_record["loss_mask"] == full_record["loss_mask"]
+        assert lite_record.get("dropped_uncommitted_tail") == full_record.get(
+            "dropped_uncommitted_tail"
+        )
 
 
 def test_excluded_trajectories_are_skipped_by_default() -> None:

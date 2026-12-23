@@ -30,6 +30,12 @@ Every emitted record has ``messages`` (strict OpenAI chat messages) and
 ``tool_sets``/``turn.tool_set``); ``loss_mask`` and ``reasoning_content`` are
 kept as the aligned arrays the capture uses.
 
+Retry/attempt branches are also captured as trajectory leaves even though the
+harness discarded their final assistant reply. By default the flattener removes
+those uncommitted tails before emitting records (and skips a retry leaf that has
+no remaining training targets); pass ``--keep-dead-branches`` to keep the raw
+capture fragments.
+
 One training-side normalization: when a request configured a single stop
 sequence and the reply finished on it (e.g. Claude Code's auto-mode classifier
 sends ``stop=["</block>"]`` and receives ``"<block>no"``), the API strips that
@@ -206,6 +212,212 @@ def _trained_turns(trajectory: dict[str, Any]) -> list[int]:
     )
 
 
+def _record_has_targets(record: dict[str, Any]) -> bool:
+    loss_mask = record.get("loss_mask")
+    return not isinstance(loss_mask, list) or any(loss_mask)
+
+
+def _message_identity(message: dict[str, Any]) -> tuple[Any, ...]:
+    """Hashable message identity that ignores training-only fields."""
+    role = message.get("role")
+    content = message.get("content")
+    if isinstance(content, (dict, list)):
+        content_key: Any = json.dumps(
+            content, sort_keys=True, ensure_ascii=False, default=str
+        )
+    elif content is None:
+        content_key = ""
+    else:
+        content_key = str(content)
+    if role == "tool":
+        return ("tool", message.get("tool_call_id") or "", content_key)
+    if role != "assistant":
+        return (role, content_key)
+    calls: list[tuple[str, str, Any]] = []
+    for call in message.get("tool_calls") or []:
+        if not isinstance(call, dict):
+            continue
+        raw_function = call.get("function")
+        function = raw_function if isinstance(raw_function, dict) else {}
+        arguments = function.get("arguments")
+        if isinstance(arguments, str):
+            try:
+                arguments_key: Any = (
+                    "json",
+                    json.dumps(
+                        json.loads(arguments),
+                        sort_keys=True,
+                        ensure_ascii=False,
+                        default=str,
+                    ),
+                )
+            except json.JSONDecodeError:
+                arguments_key = ("raw", arguments)
+        elif isinstance(arguments, (dict, list)):
+            arguments_key = (
+                "json",
+                json.dumps(arguments, sort_keys=True, ensure_ascii=False, default=str),
+            )
+        else:
+            arguments_key = ("raw", str(arguments))
+        calls.append(
+            (
+                str(call.get("id") or ""),
+                str(function.get("name") or ""),
+                arguments_key,
+            )
+        )
+    return ("assistant", content_key, tuple(calls))
+
+
+def _common_prefix_length(left: tuple[Any, ...], right: tuple[Any, ...]) -> int:
+    matched = 0
+    for left_item, right_item in zip(left, right, strict=False):
+        if left_item != right_item:
+            break
+        matched += 1
+    return matched
+
+
+def _trajectory_identities(
+    trajectory: dict[str, Any],
+) -> tuple[tuple[Any, ...] | None, ...]:
+    messages = trajectory.get("messages") or []
+    return tuple(
+        _message_identity(message) if isinstance(message, dict) else None
+        for message in messages
+    )
+
+
+def _uncommitted_tail_ids(history: dict[str, Any]) -> set[int]:
+    """Return object ids of trajectory leaves that end in an abandoned reply.
+
+    A retry/attempt branch leaf ends with an assistant message that the harness
+    never committed: another trajectory either continues a different assistant
+    reply for the same prompt, or the leaf ends in tool calls with no tool
+    result or continuation anywhere. The capture records every such upstream
+    response, so these leaves otherwise become training samples for output the
+    agent discarded.
+    """
+    trajectories = [
+        trajectory
+        for trajectory in history.get("trajectories") or []
+        if isinstance(trajectory, dict) and trajectory.get("messages")
+    ]
+    identities = {
+        id(trajectory): _trajectory_identities(trajectory)
+        for trajectory in trajectories
+    }
+    uncommitted: set[int] = set()
+    for trajectory in trajectories:
+        if trajectory.get("kind", "conversation") != "conversation" or trajectory.get(
+            "exclude_from_training"
+        ):
+            continue
+        messages = trajectory.get("messages") or []
+        last = messages[-1]
+        if not isinstance(last, dict) or last.get("role") != "assistant":
+            continue
+        last_index = len(messages) - 1
+        own = identities[id(trajectory)]
+        continued = False
+        has_committed_sibling = False
+        for other in trajectories:
+            if other is trajectory:
+                continue
+            other_messages = other.get("messages") or []
+            if len(other_messages) <= len(messages):
+                continue
+            other_identities = identities[id(other)]
+            shared = _common_prefix_length(own, other_identities)
+            if shared == len(messages):
+                # This leaf is a prefix fragment; a later request consumed its
+                # final reply and continued from it.
+                continued = True
+                break
+            if shared != last_index:
+                continue
+            other_last = other_messages[last_index]
+            if (
+                isinstance(other_last, dict)
+                and other_last.get("role") == "assistant"
+                and other_identities[last_index] != own[last_index]
+            ):
+                # Same prompt, different reply, and this trajectory continues:
+                # our leaf's reply was discarded by the retry.
+                has_committed_sibling = True
+        if continued:
+            continue
+        # A trailing tool call with no result or continuation is an abandoned
+        # attempt too, but only for trajectories that are explicitly branch
+        # leaves; standalone captures may intentionally end on a tool call.
+        abandoned_tail = bool(last.get("tool_calls")) and (
+            trajectory.get("parent_trajectory_id") is not None
+            or trajectory.get("branch_message_index") is not None
+        )
+        if has_committed_sibling or abandoned_tail:
+            uncommitted.add(id(trajectory))
+    return uncommitted
+
+
+def _drop_uncommitted_tail(trajectory: dict[str, Any]) -> dict[str, Any]:
+    """Return a copy of a leaf trajectory without its abandoned final reply."""
+    messages = list(trajectory.get("messages") or [])
+    if not messages:
+        return trajectory
+    drop_index = len(messages) - 1
+    updated = dict(trajectory)
+    updated["messages"] = messages[:drop_index]
+    for key in ("loss_mask", "reasoning_content"):
+        value = trajectory.get(key)
+        if isinstance(value, list) and len(value) == len(messages):
+            updated[key] = value[:drop_index]
+
+    dropped_turns: set[int] = set()
+    turns = trajectory.get("turns")
+    if isinstance(turns, list):
+        kept_turns: list[Any] = []
+        for turn in turns:
+            if isinstance(turn, dict) and isinstance(turn.get("message_index"), int):
+                if turn["message_index"] >= drop_index:
+                    if isinstance(turn.get("turn_index"), int):
+                        dropped_turns.add(turn["turn_index"])
+                    continue
+            kept_turns.append(turn)
+        updated["turns"] = kept_turns
+    path_turn_indices = trajectory.get("path_turn_indices")
+    if isinstance(path_turn_indices, list) and dropped_turns:
+        updated["path_turn_indices"] = [
+            index
+            for index in path_turn_indices
+            if not (isinstance(index, int) and index in dropped_turns)
+        ]
+
+    turn_message_indices = trajectory.get("turn_message_indices")
+    if isinstance(turn_message_indices, list):
+        request_classes = trajectory.get("request_classes")
+        aligned_classes = isinstance(request_classes, list) and len(
+            request_classes
+        ) == len(turn_message_indices)
+        kept_message_indices: list[Any] = []
+        kept_classes: list[Any] = []
+        for position, message_index in enumerate(turn_message_indices):
+            if isinstance(message_index, int) and message_index >= drop_index:
+                continue
+            kept_message_indices.append(message_index)
+            if aligned_classes and isinstance(request_classes, list):
+                kept_classes.append(request_classes[position])
+        updated["turn_message_indices"] = kept_message_indices
+        if aligned_classes:
+            updated["request_classes"] = kept_classes
+
+    updated["dropped_uncommitted_tail"] = {
+        "message_index": drop_index,
+        "role": "assistant",
+    }
+    return updated
+
+
 # ---------------------------------------------------------------------------
 # flattening
 # ---------------------------------------------------------------------------
@@ -317,6 +529,8 @@ def flatten_trajectory(
         reasoning = _reasoning_from_messages(messages)
     if reasoning is not None:
         record["reasoning_content"] = reasoning
+    if trajectory.get("dropped_uncommitted_tail"):
+        record["dropped_uncommitted_tail"] = trajectory["dropped_uncommitted_tail"]
     return record
 
 
@@ -570,6 +784,7 @@ def iter_records(
     train_excluded: bool = False,
     split_tool_sets: bool = False,
     restore_stop_sequences: bool = True,
+    drop_dead_branches: bool = True,
 ) -> Iterator[dict[str, Any]]:
     for history in histories:
         if mode == "stitch":
@@ -581,19 +796,29 @@ def iter_records(
             if record is not None:
                 yield record
             continue
+        uncommitted_ids = (
+            _uncommitted_tail_ids(history) if drop_dead_branches else set()
+        )
         for trajectory in history.get("trajectories") or []:
             if not isinstance(trajectory, dict):
                 continue
+            trimmed = id(trajectory) in uncommitted_ids
+            if trimmed:
+                trajectory = _drop_uncommitted_tail(trajectory)
             excluded = bool(trajectory.get("exclude_from_training"))
             if excluded and not (include_excluded or train_excluded):
                 continue
             if split_tool_sets:
-                yield from split_trajectory_by_tool_sets(
+                split_records = split_trajectory_by_tool_sets(
                     history,
                     trajectory,
                     excluded=excluded,
                     train_excluded=train_excluded,
                 )
+                for record in split_records:
+                    if trimmed and not _record_has_targets(record):
+                        continue
+                    yield record
                 continue
             record = flatten_trajectory(
                 history,
@@ -609,6 +834,8 @@ def iter_records(
                 ]
                 record["loss_mask_recomputed"] = True
                 embed_loss_mask_into_messages(record["messages"], record["loss_mask"])
+            if trimmed and not _record_has_targets(record):
+                continue
             yield record
 
 
@@ -767,6 +994,15 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Keep trajectories marked exclude_from_training (e.g. auxiliary calls)",
     )
     parser.add_argument(
+        "--keep-dead-branches",
+        dest="drop_dead_branches",
+        action="store_false",
+        help=(
+            "Keep retry/attempt branch tails that the harness never committed "
+            "(by default the abandoned final assistant reply is dropped)"
+        ),
+    )
+    parser.add_argument(
         "--no-restore-stop-sequences",
         dest="restore_stop_sequences",
         action="store_false",
@@ -881,6 +1117,7 @@ def _record_options(args: Any) -> dict[str, Any]:
         "train_excluded": args.train_excluded,
         "split_tool_sets": args.split_tool_sets,
         "restore_stop_sequences": args.restore_stop_sequences,
+        "drop_dead_branches": args.drop_dead_branches,
         "verbatim": args.stitch_verbatim,
         "normalize": args.normalize_for_hf,
         "validate": args.validate or args.strict,
@@ -906,6 +1143,7 @@ def _flatten_history_payload_lines(
         train_excluded=options["train_excluded"],
         split_tool_sets=options["split_tool_sets"],
         restore_stop_sequences=options["restore_stop_sequences"],
+        drop_dead_branches=options["drop_dead_branches"],
     ):
         records += 1
         if options["validate"]:
@@ -1271,6 +1509,7 @@ def main(argv: list[str] | None = None) -> int:
                 train_excluded=args.train_excluded,
                 split_tool_sets=args.split_tool_sets,
                 restore_stop_sequences=args.restore_stop_sequences,
+                drop_dead_branches=args.drop_dead_branches,
             ):
                 history_records += 1
                 reporter.update(
