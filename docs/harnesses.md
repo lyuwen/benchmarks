@@ -466,6 +466,13 @@ generic OpenAI-compatible gateways (`supportsStore: false`,
 `reasoning_effort`); the benchmark's sampling parameters still reach the backend
 through the proxy overlay.
 
+- **Retries and timeouts:** the provider route sets `retryPolicy` to normal mode
+  with `maxRetries: 0`, and both `timeoutMs` and `streamIdleTimeoutMs` follow
+  `--harness-api-timeout-ms`. Without this, dsh's default five retries and
+  5-minute stream-idle watchdog would abort a call the capture proxy is still
+  forwarding (it waits for the full upstream reply before streaming to the
+  client) and retry it, overlapping a second in-flight upstream request. The
+  benchmark's conversation timeout remains the single outer bound.
 - **Permissions:** `--harness-permission-mode` maps onto dsh presets:
   `danger-full-access` / `bypassPermissions` / `auto` → unrestricted (default
   when skip-permissions is on), `workspace-write` / `acceptEdits` / `default` →
@@ -864,6 +871,10 @@ uv run harness-flatten-histories histories.jsonl -o flat-aux.jsonl --train-exclu
 uv run harness-flatten-histories histories.jsonl --include-excluded \
   --no-restore-stop-sequences
 
+# keep uncommitted retry/attempt branch tails instead of dropping them
+uv run harness-flatten-histories histories.jsonl -o flat-raw-branches.jsonl \
+  --keep-dead-branches
+
 # fail on format/consistency problems (useful in CI)
 uv run harness-flatten-histories histories.jsonl --strict
 ```
@@ -894,6 +905,11 @@ Notes:
   replayed tool inputs (Bash `cd <cwd> &&` stripping, Edit defaults). Use
   `--mode stitch` (optionally `--stitch-verbatim`) for one trajectory per
   session, or keep fragments as separate loss-masked samples.
+- The capture also exports retry/attempt leaves whose final assistant reply was
+  never committed (equivalent requests share the same prompt but the harness
+  continued a different reply). Flattening drops such an uncommitted final
+  reply, and drops the whole record if no training targets remain; pass
+  `--keep-dead-branches` to preserve the raw fragments.
 - Tool lists are per request: the history dump keeps deduplicated variants in
   `trajectories[].tool_sets` with a `turns[].tool_set` index. The flattened
   `tools` field is the variant used by the trajectory's last turn (falling back

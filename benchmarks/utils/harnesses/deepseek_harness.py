@@ -201,11 +201,22 @@ class DeepSeekHarness:
                 "maxTokensField": "max_tokens",
             },
             "models": [model],
+            # The capture proxy calls the upstream non-streaming and only
+            # streams the completed reply to the harness, so a long silent gap
+            # is normal. Disable dsh's own retries: after a timeout they would
+            # start a second upstream request while the proxy is still serving
+            # the abandoned first one, doubling in-flight model requests. The
+            # benchmark's conversation timeout is the single outer bound.
+            "retryPolicy": {"mode": "normal", "maxRetries": 0},
         }
         if config.custom_headers:
             provider["headers"] = dict(config.custom_headers)
         if config.api_timeout_ms:
             provider["timeoutMs"] = config.api_timeout_ms
+            # dsh's default stream-idle watchdog is 5 minutes, independent of
+            # timeoutMs; pin it above the proxy's upstream request timeout so
+            # the proxy (not the harness) ends a slow call.
+            provider["streamIdleTimeoutMs"] = config.api_timeout_ms
         patch: list[dict[str, Any]] = [
             {
                 "id": "agent-default-model",

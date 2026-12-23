@@ -698,7 +698,7 @@ class Evaluation(ABC, BaseModel):
                     # applied to the LLM before any adapter manages requests).
                     routing_key = self._begin_rollout_routing()
                     if routing_key is not None:
-                        logger.debug(
+                        logger.info(
                             "[child] routing key id=%s attempt=%d retry=%d key=%s",
                             instance.id,
                             critic_attempt,
