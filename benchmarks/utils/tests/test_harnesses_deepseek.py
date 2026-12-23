@@ -79,6 +79,7 @@ def test_build_patch_configures_provider_and_compaction() -> None:
         compaction_threshold=50,
         max_output_tokens=8192,
         custom_headers={"x-custom": "value"},
+        api_timeout_ms=600_000,
     )
     patch = DeepSeekHarness().build_patch(
         config, proxy_url="http://host.docker.internal:34567", harness_model="served"
@@ -102,6 +103,12 @@ def test_build_patch_configures_provider_and_compaction() -> None:
         "maxTokensField": "max_tokens",
     }
     assert provider["headers"] == {"x-custom": "value"}
+    # Retries would stack an abandoned upstream call and its retry in the
+    # capture proxy; both the request and stream-idle timeouts must follow the
+    # configured API timeout instead of dsh's 5-minute stream-idle default.
+    assert provider["retryPolicy"] == {"mode": "normal", "maxRetries": 0}
+    assert provider["timeoutMs"] == 600_000
+    assert provider["streamIdleTimeoutMs"] == 600_000
     assert rows["session-title-llm"]["disabled"] is True
     compaction = rows["compaction-basic"]["config"]
     assert compaction["thresholdRatio"] == 0.5

@@ -466,6 +466,13 @@ generic OpenAI-compatible gateways (`supportsStore: false`,
 `reasoning_effort`); the benchmark's sampling parameters still reach the backend
 through the proxy overlay.
 
+- **Retries and timeouts:** the provider route sets `retryPolicy` to normal mode
+  with `maxRetries: 0`, and both `timeoutMs` and `streamIdleTimeoutMs` follow
+  `--harness-api-timeout-ms`. Without this, dsh's default five retries and
+  5-minute stream-idle watchdog would abort a call the capture proxy is still
+  forwarding (it waits for the full upstream reply before streaming to the
+  client) and retry it, overlapping a second in-flight upstream request. The
+  benchmark's conversation timeout remains the single outer bound.
 - **Permissions:** `--harness-permission-mode` maps onto dsh presets:
   `danger-full-access` / `bypassPermissions` / `auto` → unrestricted (default
   when skip-permissions is on), `workspace-write` / `acceptEdits` / `default` →
