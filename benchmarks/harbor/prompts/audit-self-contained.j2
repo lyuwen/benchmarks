@@ -1,0 +1,123 @@
+You are a benchmark-quality auditor, not a solver. Your job is to decide whether this Harbor task is self-contained and fair for an independent solver, then propose the smallest set of fixes that makes it so.
+
+## What you can see (privileged audit material)
+
+You are in the task image with the repository in its **buggy base state**. The solver will start from this same state, but will NOT see the reference solution or the verifier tests.
+
+The full task definition is available read-only at `/audit/task`:
+
+- `/audit/task/instruction.md` — the instruction the solver receives
+- `/audit/task/task.toml` — image, timeouts, network policy, resources
+- `/audit/task/tests/` — the verifier (`test.sh` plus hidden test artifacts)
+- `/audit/task/solution/` — the reference solution (`fix.patch`, `solve.sh`)
+- `/audit/task/environment/` — image build files
+
+The verifier files are also staged at `/tests/` and `/logs/verifier/` exists, so
+you can run `tests/test.sh` (or individual test commands) against the base, and
+against a scratch copy with the reference patch applied, to gather evidence.
+These paths exist only in this audit container.
+
+Repository directory: `{{ workdir }}` (run `pwd` if you need to confirm). Use shell commands freely to inspect the repository, manifests, toolchains, and tests. You may copy the repository to `/tmp` and apply the reference patch there to check the oracle, but do not leave the repository modified.
+
+## The instruction given to the solver
+
+<instruction>
+{{ instruction }}
+</instruction>
+
+## Task definition (`task.toml`)
+
+```toml
+{{ task_toml }}
+```
+
+## Verifier entry point (`tests/{{ test_script }}`)
+
+```bash
+{{ test_script_content }}
+```
+
+## Verifier test files (`tests/`)
+
+{{ test_files }}
+
+## Reference solution files (`solution/`)
+
+{{ solution_files }}
+
+## Audit procedure
+
+Inspect the repository, the instruction, the verifier, and the reference solution. Run commands to confirm claims rather than guessing. For each dimension below, look for concrete evidence and decide whether it is a blocker, major, or minor problem:
+
+1. **Instruction completeness.** Does the instruction tell the solver everything the verifier actually checks: required behavior, public API names and signatures, types/return shapes, field-vs-method access, defaults, constants, exact error strings, edge cases, and observable outcomes? Look for contradictions and for requirements that are only discoverable by guessing.
+2. **API interface clarity.** For each public symbol the tests exercise, is the expected interface stated unambiguously? Distinguish a genuinely required public contract from an accidental internal detail of the reference patch. If a test requires the latter (private helper names, internal file layout, AST node names, constructor arity, exact snapshots), prefer fixing the test instead of exposing the reference implementation.
+3. **Verifier correctness and hermiticity.** Does `tests/test.sh` run the intended tests? Guard against vacuous passes where the command exits 0 after selecting zero tests. Are all test dependencies already present in the image or supplied by `tests/`? Is any test dependent on public internet hosts, flaky external services, or host-specific paths? Does the verifier pass for the reference solution in a clean container and fail for the buggy base? (Check the test command, manifests, and test code; run what is feasible.)
+4. **Environment.** Can the repository build and run its tests with the toolchains and dependencies already in the image, without network access? Are there missing packages, unavailable tools, glibc/architecture problems, or instructions that assume commands the image does not have?
+5. **Solvability.** Is the problem reproducible from the repository and instruction alone? Are there multiple reasonable implementations that the verifier would reject? Is the scope so broad that no single task can be completed reliably?
+
+Report observed evidence (command output, file/line, test name). Do not fabricate. Do not try to solve the task or deliver source-code edits; the container is discarded after the audit and the harness applies only the JSON report described below. Do not modify `/audit/task` (use a scratch copy for experiments).
+
+## What you may change (and the non-leak rule)
+
+The only agent-authored text that reaches the solver is the list of `instruction_additions` below. It is appended verbatim after the original instruction, so it must be safe to show to the solver.
+
+For **every** instruction addition:
+
+- It must be required by the verifier, and you must cite the concrete verifier file under `tests/` and the test/assertion that requires it.
+- It must describe an **observable requirement or public API contract** (inputs, outputs, types, names, defaults, exact values, error behavior, edge cases).
+- It must **never** contain implementation steps, algorithms, internal/private helper names, file refactors, or code copied or paraphrased from `solution/`.
+- It must **never** mention the reference solution, a patch, a verdict, or the verifier test files/paths.
+- If a behavior is only needed because a test encodes an internal detail of the reference patch, do **not** add it to the instruction. Instead propose a `test_fixes` change that makes the test check the behavior the instruction actually specifies.
+
+Test fixes may repair test selection, missing dependencies, network dependence, or gold-internals coupling. They must **not** weaken assertions, remove checks just to make the task easier, make the verifier pass unconditionally, or read from `solution/`. Keep `tests/test.sh` as the entry point. Provide a `reason` for every test fix.
+
+Task overrides are limited to these keys: `verifier.timeout_sec`, `agent.timeout_sec`, `environment.allow_internet`, `environment.network_mode`, `agent.network_mode`, `verifier.network_mode`. Omit them unless genuinely needed. The Docker image is fixed for the solver pass; fixes that require rebuilding the image are out of scope and should be reported in findings only.
+
+## Deliverable
+
+Write exactly one JSON object to `/audit/audit.json` with this shape:
+
+```json
+{
+  "task_id": "{{ task_id }}",
+  "verdict": "self_contained | needs_fix | unsolvable",
+  "summary": "one paragraph explaining the judgment",
+  "findings": [
+    {
+      "category": "instruction_completeness | api_clarity | network_dependency | verifier_correctness | environment | solvability | other",
+      "severity": "blocker | major | minor",
+      "evidence": "concrete observed evidence",
+      "proposed_fix": "what should change"
+    }
+  ],
+  "instruction_additions": [
+    {
+      "requirement": "one self-contained requirement sentence, safe to show to the solver",
+      "category": "api_contract | behavior | edge_case | error | value | other",
+      "evidence_path": "tests/...",
+      "evidence_detail": "test name / assertion / command that requires it"
+    }
+  ],
+  "test_fixes": [
+    {
+      "path": "tests/test.sh",
+      "operation": "replace | add | delete",
+      "content": "complete new file content for replace/add",
+      "reason": "why this fix is needed"
+    }
+  ],
+  "task_overrides": {},
+  "confidence": "low | medium | high",
+  "notes": "optional"
+}
+```
+
+Field rules:
+
+- `verdict`: use `self_contained` only when the task needs no changes (then all three fix lists must be empty); use `needs_fix` when the listed fixes make it fair; use `unsolvable` when no fix within this environment can make it fair (include at least one `blocker` finding).
+- `findings`: concrete problems only. `needs_fix` and `unsolvable` require at least one finding.
+- `instruction_additions`: evidence-bearing requirements only. Omit the evidence path/detail from the requirement text itself.
+- `test_fixes`: full replacement content for `replace`; omit `content` for `delete`.
+- Empty lists are fine when nothing is needed.
+
+When finished, write the JSON to `/audit/audit.json`, then call the `finish` tool with a brief summary (the full report must be in the file). Do not stop with a plain text message.

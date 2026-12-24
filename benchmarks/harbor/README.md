@@ -7,19 +7,50 @@ artifacts, result records); Harbor supplies the task specification and the
 verifier contract. No part of the `harbor` Python package is imported, so this
 adapter cannot conflict with the SDK dependency tree.
 
-Four entry points are registered in `pyproject.toml`:
+Five entry points are registered in `pyproject.toml`:
 
 | Command | Module | Purpose |
 |---|---|---|
 | `harbor-infer` | `benchmarks.harbor.run_infer` | OpenHands agent: run inference + verification for selected tasks. |
+| `harbor-infer-audit` | `benchmarks.harbor.run_infer_audit` | Round 1 self-containment audit: privileged inspection of the task/solution/tests, producing fixed tasks for round 2. |
 | `harbor-infer-harnesses` | `benchmarks.harbor.run_infer_harnesses` | Blackbox harness (Claude Code / DeepSeek Harness) inside the task container. |
 | `harbor-infer-miniswe` | `benchmarks.harbor.run_infer_miniswe` | mini-swe-agent loop over the provisioned Harbor workspace. |
 | `harbor-eval` | `benchmarks.harbor.eval_infer` | Summarize persisted results (never re-runs inference). |
 
-All three inference entry points share Harbor's workspace provisioning (task
-env, cpus/memory, healthcheck, network policy), collect hooks, artifact
-collection, verifier execution, trial records, and resume behaviour. They
-differ only in the agent loop.
+The inference entry points share Harbor's workspace provisioning (task env,
+cpus/memory, healthcheck, network policy), collect hooks, artifact collection,
+verifier execution, trial records, and resume behaviour. They differ in the
+agent loop (and `harbor-infer-audit` additionally performs the privileged
+self-containment audit described below).
+
+## Two-round self-containment workflow
+
+For SWE-style datasets such as LegoFlow-SWE, `harbor-infer-audit` runs a
+privileged **audit** pass before the normal inference pass. The auditor sees
+the task's instruction, image, reference `solution/`, and verifier `tests/`,
+then reports self-containment problems (instruction completeness, API clarity,
+network dependence, verifier bugs) and writes a fixed task directory:
+
+```bash
+# Round 1: audit (solution/tests visible; no verifier run)
+uv run harbor-infer-audit .llm_config/model.json \
+  --tasks-path examples/LegoFlow-SWE/tasks-anti-hack-images-verified \
+  --select selection.txt --output-dir eval_outputs/legoflow-audit
+
+# Round 2: solve from a fresh container; verifier runs normally
+uv run harbor-infer .llm_config/model.json \
+  --tasks-path <audit-output>/fixed_tasks \
+  --output-dir eval_outputs/legoflow-solve
+```
+
+The audit output contains `audits/<id>.json` (findings, verdict, leak-check
+results) and `fixed_tasks/<relative-path>/`. A fixed task excludes `solution/`
+and carries the original instruction plus only test-evidenced requirements; the
+leak guard rejects copied solution code, patch references, and hidden-test
+names. Round 2 is unchanged `harbor-infer`: it starts a fresh container from
+the original task image, never exposes tests before the solver finishes, and
+then runs the (possibly fixed) verifier. See `benchmarks/harbor/CLAUDE.md` for
+the schema, guards, output layout, and failure semantics.
 
 ## Pinned reference
 

@@ -80,6 +80,7 @@ from benchmarks.utils.evaluation_utils import (
     get_default_on_result_writer,
 )
 from benchmarks.utils.fake_user_response import (
+    FakeUserResponseFn,
     run_conversation_with_fake_user_response,
     run_conversation_with_smart_fake_user_response,
     sync_remote_conversation_state,
@@ -1309,9 +1310,7 @@ class HarborEvaluation(Evaluation):
         record-writing pipeline in :meth:`evaluate_instance`.
         """
         del trial_dir  # OpenHands needs no trial-scoped state here
-        instruction = build_agent_instruction(
-            task, include_instructions=self.include_finalize_instructions
-        )
+        instruction = self._instruction_for_agent(task, instance)
         agent_started = time.monotonic()
         agent_status = AGENT_STATUS_COMPLETED
         agent_error: str | None = None
@@ -1351,11 +1350,22 @@ class HarborEvaluation(Evaluation):
             agent_timeout = self._agent_timeout(task)
             deadline = time.monotonic() + agent_timeout if agent_timeout else None
             try:
-                fake_user_runner = (
-                    run_conversation_with_smart_fake_user_response
-                    if self.smart_fake_user
-                    else run_conversation_with_fake_user_response
-                )
+                custom_fake_user = self._fake_user_response_fn()
+                if custom_fake_user is not None:
+                    # A stage-specific response overrides the harness-wide
+                    # smart-fake-user switch: multi-stage prompts need a nudge
+                    # toward their own terminal action (e.g. an audit report),
+                    # not the generic "keep fixing" message.
+                    fake_user_runner = run_conversation_with_fake_user_response
+                    fake_user_kwargs: dict[str, Any] = {
+                        "fake_user_response_fn": custom_fake_user
+                    }
+                elif self.smart_fake_user:
+                    fake_user_runner = run_conversation_with_smart_fake_user_response
+                    fake_user_kwargs = {}
+                else:
+                    fake_user_runner = run_conversation_with_fake_user_response
+                    fake_user_kwargs = {}
                 max_iterations = self.metadata.max_iterations
                 budget_warning_after = (
                     max(1, int(max_iterations * 0.9))
@@ -1368,6 +1378,7 @@ class HarborEvaluation(Evaluation):
                     deadline=deadline,
                     budget_warning_after=budget_warning_after,
                     budget_warning=_BUDGET_WARNING_TEXT,
+                    **fake_user_kwargs,
                 )
             except TimeoutError as exc:
                 agent_status = AGENT_STATUS_TIMEOUT
@@ -1413,6 +1424,27 @@ class HarborEvaluation(Evaluation):
             metrics=metrics,
             timeout_sec=self._agent_timeout(task),
         )
+
+    # -- stage hooks -------------------------------------------------------
+
+    def _instruction_for_agent(self, task: HarborTask, instance: EvalInstance) -> str:
+        """Return the user instruction delivered to the agent for this trial.
+
+        Multi-stage workflows override this to inject a stage prompt while
+        keeping the rest of the Harbor trial lifecycle unchanged.
+        """
+        del instance
+        return build_agent_instruction(
+            task, include_instructions=self.include_finalize_instructions
+        )
+
+    def _fake_user_response_fn(self) -> FakeUserResponseFn | None:
+        """Optional stage-specific fake-user response generator.
+
+        Returning ``None`` keeps the default (fixer-oriented) response and the
+        ``--smart-fake-user`` switch. A workflow stage returns its own callable.
+        """
+        return None
 
     def _capture_conversation_archive(
         self, workspace: RemoteWorkspace, instance: EvalInstance
