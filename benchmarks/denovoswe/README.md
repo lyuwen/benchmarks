@@ -56,6 +56,38 @@ both the agent-server path and the blackbox-harness path.
   (Claude Code / DeepSeek Harness) inside the task container, with
   rollout-manager trajectory capture
 
+### Derived review workflow (`denovoswe-infer-harnesses-review`)
+
+[`run_infer_harnesses_review.py`](run_infer_harnesses_review.py) is a derived
+entry point that runs three passes in the **same** task container, reusing the
+installed harness distribution and per-stage rollout-manager captures:
+
+1. **implement** — the normal from-scratch implementation pass.
+2. **review** — an independent reviewer agent inspects the implementation
+   against the specification, installs it with `pip install -e .`, runs import
+   and behavior checks, and writes a JSON verdict to
+   `/tmp/denovoswe-review/verdict.json`. The review pass is read-only with
+   respect to the repository: any repository change it leaves behind is reset
+   before the next pass.
+3. **fix** — only when the verdict reports flaws, another implementation pass
+   receives the reviewer's issue list and the normal implementation prompt, and
+   fixes those issues in the existing package.
+
+`--review-max-rounds N` repeats review→fix cycles (default `1`, i.e. one review
+and at most one fix). The reviewer uses the same `--harness` and LLM as the
+implementation passes and does not receive an implementation workflow memory
+file. Stage rollout exports are named
+`rollout/<instance>.attempt<N>.{implement,review1,fix1,...}.json`; the final
+history's `workflow` field records every stage, round verdict, and the final
+implementation commit. The judge runs once on the final implementation patch
+(the original post-clean baseline to the final implementation commit).
+
+The base `denovoswe-infer-harnesses` entry point accepts `--review-pass` to opt
+in; `denovoswe-infer-harnesses-review` enables it by default (`--no-review-pass`
+disables it again). Relevant flags: `--review-pass`,
+`--review-prompt-path`, `--review-verdict-file`, `--review-max-rounds`,
+`--review-max-iterations`, `--review-timeout`.
+
 ### Evaluation ([`judge.py`](judge.py))
 
 `--judge denovoswe` runs a **self-contained** judge in a fresh container from
@@ -95,6 +127,10 @@ uv run python benchmarks/denovoswe/run_infer-no-think-no-task.py \
 
 # Blackbox harness inside the task container
 uv run denovoswe-infer-harnesses .llm_config/model.json \
+    --harness claude-code --n-limit 1 --num-workers 1 --judge denovoswe
+
+# Derived implement -> review -> conditional fix workflow (same container)
+uv run denovoswe-infer-harnesses-review .llm_config/model.json \
     --harness claude-code --n-limit 1 --num-workers 1 --judge denovoswe
 
 # Point at a registry mirror
@@ -144,12 +180,16 @@ benchmarks/denovoswe/
     __init__.py
     clean.sh                     # vendored from AweAgent-2 denovo_swe task
     prepare.py                   # pre-agent clean/spec/pip-freeze preparation
+    review.py                    # review verdict parsing + feedback prompt helper
     _eval_driver.py              # stdlib-only in-container evaluation driver
     judge.py                     # @register_judge("denovoswe")
     prompts/default.j2           # from-scratch implementation prompt
     prompts/harness-default.j2   # blackbox-harness variant
+    prompts/review.j2            # in-container reviewer prompt
+    prompts/review-feedback.j2   # reviewer-findings block for the fix pass
     run_infer.py
     run_infer-no-think-no-task.py
     run_infer_harnesses.py
+    run_infer_harnesses_review.py # derived implement -> review -> fix entry point
     tests/
 ```

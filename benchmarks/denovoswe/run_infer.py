@@ -137,13 +137,22 @@ def get_instruction(
     instance: dict,
     metadata: EvalMetadata,
     workspace_path: str,
+    *,
+    prompt_path: str | None = None,
+    extra_context: dict[str, Any] | None = None,
 ) -> str:
-    """Generate instruction for the agent."""
-    assert metadata.details is not None
-    assert metadata.prompt_path is not None
+    """Generate instruction for the agent.
 
-    prompts_dir = os.path.dirname(metadata.prompt_path)
-    template_name = os.path.basename(metadata.prompt_path)
+    ``prompt_path`` overrides ``metadata.prompt_path`` for derived workflows
+    (for example a review pass) and ``extra_context`` adds template variables
+    without changing the default prompt context.
+    """
+    assert metadata.details is not None
+    resolved_prompt_path = prompt_path or metadata.prompt_path
+    assert resolved_prompt_path is not None
+
+    prompts_dir = os.path.dirname(resolved_prompt_path)
+    template_name = os.path.basename(resolved_prompt_path)
     env = Environment(loader=FileSystemLoader(prompts_dir))
     template = env.get_template(template_name)
 
@@ -154,6 +163,8 @@ def get_instruction(
         "metadata": metadata,
         "test_instructions": "",
     }
+    if extra_context:
+        context.update(extra_context)
     return template.render(context)
 
 

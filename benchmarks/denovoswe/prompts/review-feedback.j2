@@ -1,0 +1,22 @@
+
+<REVIEW_FEEDBACK>
+An independent review of your current implementation in `{{ repo_path }}` found
+flaws. This is a continuation of the same task: the implementation already
+exists in the working tree. Fix every issue below in the existing package, then
+re-run the verification steps required by the instructions and specification
+included above in this prompt.
+
+Reviewer summary: {{ summary or "(no summary provided)" }}
+Issues:
+{% if issues %}{% for issue in issues %}- {{ issue }}
+{% endfor %}{% else %}- The reviewer reported the implementation is incomplete but did not list individual issues. Re-check every documented public API and behavior against the specification.
+{% endif %}
+
+Requirements for this fix pass:
+- Update the existing implementation; do not restart from scratch and do not
+  create a `target_repo/` directory.
+- Keep every documented public signature and behavior exactly as specified.
+- Do not modify `README.md` or any test file.
+- Leave the finished implementation in the working tree and end your turn when
+  the issues are fixed.
+</REVIEW_FEEDBACK>
