@@ -166,11 +166,13 @@ def test_collect_pairs_and_filters_by_solve_reward(tmp_path: Path) -> None:
 
     all_output = tmp_path / "all.jsonl"
     failed_output = tmp_path / "failed.jsonl"
+    passed_output = tmp_path / "passed.jsonl"
     stats = collect.collect_histories(
         [_pattern(root, "audit")],
         [_pattern(root, "solve")],
         output=all_output,
         failed_output=failed_output,
+        passed_output=passed_output,
     )
 
     assert stats == collect.CollectStats(
@@ -189,6 +191,7 @@ def test_collect_pairs_and_filters_by_solve_reward(tmp_path: Path) -> None:
         audit_written=3,
         solve_written=3,
         failed_written=4,
+        passed_written=2,
         passed_instances=1,
         skipped=0,
     )
@@ -223,6 +226,11 @@ def test_collect_pairs_and_filters_by_solve_reward(tmp_path: Path) -> None:
         ("failed", "audit"),
         ("failed", "solve"),
         ("solve-only", "solve"),
+    ]
+    passed_records = _records(passed_output)
+    assert [(r["instance_id"], r["stage"]) for r in passed_records] == [
+        ("passed", "audit"),
+        ("passed", "solve"),
     ]
 
 
@@ -260,6 +268,7 @@ def test_collect_selects_latest_history_per_stage(tmp_path: Path) -> None:
         [_pattern(root, "solve")],
         output=all_output,
         failed_output=tmp_path / "failed.jsonl",
+        passed_output=tmp_path / "passed.jsonl",
     )
 
     assert stats.audit_duplicates_dropped == 1
@@ -292,6 +301,7 @@ def test_flatten_keeps_passes_separate_and_unique(tmp_path: Path) -> None:
         [_pattern(root, "solve")],
         output=all_output,
         failed_output=tmp_path / "failed.jsonl",
+        passed_output=tmp_path / "passed.jsonl",
     )
 
     rows = [
@@ -350,6 +360,7 @@ def test_collect_skips_malformed_history(tmp_path: Path, capsys) -> None:
         [_pattern(root, "solve")],
         output=tmp_path / "all.jsonl",
         failed_output=tmp_path / "failed.jsonl",
+        passed_output=tmp_path / "passed.jsonl",
     )
 
     assert stats.skipped == 1

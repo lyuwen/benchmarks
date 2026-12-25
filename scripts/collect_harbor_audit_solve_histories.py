@@ -13,6 +13,8 @@ history:
 * ``--failed-output`` (default ``audit_solve_failed.jsonl``): the same records
   only for instances whose solve ``test_result.verifier.reward`` is not exactly
   ``1.0``.
+* ``--passed-output`` (default ``audit_solve_passed.jsonl``): the same records
+  only for instances whose solve reward is exactly ``1.0``.
 
 Audit and solve trajectories are deliberately **not** concatenated into one
 history object.  The standalone flattener (``extract_trajectories_jsonl.py``)
@@ -35,7 +37,8 @@ Example::
       --audit-pattern 'logs/RUN/[00000-04932]/audit/**/trials/*/attempt-*/*/history.json' \\
       --solve-pattern 'logs/RUN/[00000-04932]/solve/**/trials/*/attempt-*/*/history.json' \\
       --output audit_solve_histories.jsonl \\
-      --failed-output audit_solve_failed.jsonl
+      --failed-output audit_solve_failed.jsonl \\
+      --passed-output audit_solve_passed.jsonl
 
 Then flatten with::
 
@@ -63,6 +66,7 @@ from tqdm import tqdm
 
 DEFAULT_OUTPUT = "audit_solve_histories.jsonl"
 DEFAULT_FAILED_OUTPUT = "audit_solve_failed.jsonl"
+DEFAULT_PASSED_OUTPUT = "audit_solve_passed.jsonl"
 PASSED_REWARD = 1.0
 STAGE_AUDIT = "audit"
 STAGE_SOLVE = "solve"
@@ -89,6 +93,7 @@ class CollectStats:
     audit_written: int
     solve_written: int
     failed_written: int
+    passed_written: int
     passed_instances: int
     skipped: int
 
@@ -282,9 +287,10 @@ def collect_histories(
     *,
     output: str | Path = DEFAULT_OUTPUT,
     failed_output: str | Path = DEFAULT_FAILED_OUTPUT,
+    passed_output: str | Path = DEFAULT_PASSED_OUTPUT,
     jobs: int | None = None,
 ) -> CollectStats:
-    """Write all selected pass histories and the solve-failed subset.
+    """Write all selected pass histories plus the solve-passed/failed subsets.
 
     Audit and solve are paired by ``instance_id``.  If an instance has several
     histories in one pass (retries), the newest by modification time is selected.
@@ -305,7 +311,8 @@ def collect_histories(
 
     output_path = Path(output)
     failed_path = Path(failed_output)
-    for path in (output_path, failed_path):
+    passed_path = Path(passed_output)
+    for path in (output_path, failed_path, passed_path):
         path.parent.mkdir(parents=True, exist_ok=True)
 
     instance_ids = sorted(set(audit_by_instance) | set(solve_by_instance))
@@ -315,11 +322,13 @@ def collect_histories(
     audit_written = 0
     solve_written = 0
     failed_written = 0
+    passed_written = 0
     passed_instances = 0
 
     with (
         output_path.open("wb") as output_handle,
         failed_path.open("wb") as failed_handle,
+        passed_path.open("wb") as passed_handle,
     ):
         for instance_id in tqdm(
             instance_ids,
@@ -379,6 +388,10 @@ def collect_histories(
                     failed_handle.write(line)
                     failed_handle.write(b"\n")
                     failed_written += 1
+                else:
+                    passed_handle.write(line)
+                    passed_handle.write(b"\n")
+                    passed_written += 1
 
     return CollectStats(
         expanded_audit_patterns=len(expanded_audit),
@@ -396,6 +409,7 @@ def collect_histories(
         audit_written=audit_written,
         solve_written=solve_written,
         failed_written=failed_written,
+        passed_written=passed_written,
         passed_instances=passed_instances,
         skipped=audit_skipped + solve_skipped,
     )
@@ -445,6 +459,14 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--passed-output",
+        default=DEFAULT_PASSED_OUTPUT,
+        help=(
+            "JSONL output for records whose solve verifier reward is exactly 1.0 "
+            f"(default: {DEFAULT_PASSED_OUTPUT})."
+        ),
+    )
+    parser.add_argument(
         "-j",
         "--jobs",
         type=int,
@@ -462,8 +484,15 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.jobs is not None and args.jobs < 1:
         parser.error("--jobs must be >= 1")
-    if Path(args.output).resolve() == Path(args.failed_output).resolve():
-        parser.error("--output and --failed-output must be different files")
+    outputs = {
+        "--output": Path(args.output).resolve(),
+        "--failed-output": Path(args.failed_output).resolve(),
+        "--passed-output": Path(args.passed_output).resolve(),
+    }
+    if len(set(outputs.values())) != len(outputs):
+        parser.error(
+            "--output, --failed-output and --passed-output must be different files"
+        )
 
     try:
         stats = collect_histories(
@@ -471,6 +500,7 @@ def main(argv: list[str] | None = None) -> int:
             args.solve_pattern,
             output=args.output,
             failed_output=args.failed_output,
+            passed_output=args.passed_output,
             jobs=args.jobs,
         )
     except ValueError as exc:
@@ -491,8 +521,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     print(
         f"wrote {stats.audit_written} audit + {stats.solve_written} solve record(s) "
-        f"to {args.output} and {stats.failed_written} record(s) to "
-        f"{args.failed_output}"
+        f"to {args.output}; failed={stats.failed_written} to {args.failed_output}; "
+        f"passed={stats.passed_written} to {args.passed_output}"
     )
     print(
         f"passed solve instances: {stats.passed_instances}; "
