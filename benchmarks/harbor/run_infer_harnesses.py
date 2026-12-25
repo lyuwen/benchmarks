@@ -82,6 +82,43 @@ def _harness_unsupported(task: HarborTask) -> str | None:
     return None
 
 
+def _synthesize_git_baseline(
+    workspace: RemoteWorkspace, workdir: str, task_id: str
+) -> str:
+    """Create a single-commit git baseline for a gitless task image.
+
+    The commit captures only the image's current working tree: no upstream
+    history, remotes, or fix commits are exposed to the agent. Returns the new
+    commit hash.
+    """
+    if (workdir.strip().rstrip("/") or "/") == "/":
+        raise HarborTaskError(
+            f"task {task_id!r} has no [metadata].base_commit_hash and no readable "
+            "git repository; refusing to create a synthetic baseline at the "
+            f"filesystem root ({workdir!r}). Set [environment].workdir to the task "
+            "working directory or provide a git repository."
+        )
+    command = (
+        "git init -q && "
+        "git add -A && "
+        "git -c user.name='Harbor Evaluation' "
+        "-c user.email='harbor@localhost' "
+        "-c commit.gpgsign=false "
+        "commit --no-verify -q -m 'harbor synthetic baseline' && "
+        "git rev-parse HEAD"
+    )
+    result = workspace.execute_command(command, cwd=workdir)
+    commit = (result.stdout or "").strip()
+    if result.exit_code != 0 or not commit:
+        raise HarborTaskError(
+            f"task {task_id!r} has no [metadata].base_commit_hash, no readable "
+            "git repository, and creating a synthetic baseline at "
+            f"{workdir} failed: "
+            f"{(result.stderr or result.stdout).strip()[:1000]}"
+        )
+    return commit
+
+
 class HarborHarnessEvaluation(HarborEvaluation):
     """Harbor evaluator whose per-instance agent loop is a blackbox harness."""
 
@@ -104,6 +141,15 @@ class HarborHarnessEvaluation(HarborEvaluation):
         return {"status": "skipped", "reason": "harness runner owns finalization"}
 
     harness_config: HarnessConfig = Field(default_factory=HarnessConfig)
+    harness_synthetic_git_baseline: bool = Field(
+        default=False,
+        description=(
+            "Create a single-commit git baseline in the task working directory "
+            "when the task declares no [metadata].base_commit_hash and the image "
+            "has no readable git repository. Off by default; the commit contains "
+            "only the image's current working tree."
+        ),
+    )
 
     _prepared_managers: dict[str, tuple[RolloutManager, str]] = PrivateAttr(
         default_factory=dict
@@ -193,27 +239,39 @@ class HarborHarnessEvaluation(HarborEvaluation):
                 )
                 repo_path = (discovered.stdout or "").strip()
                 if discovered.exit_code != 0 or not repo_path:
-                    raise HarborTaskError(
-                        f"task {task.id!r} has no [metadata].base_commit_hash "
-                        "and no git repository is readable at the image working "
-                        "directory, /app, or /testbed: "
-                        f"{(discovered.stderr or discovered.stdout).strip()[:1000]}"
+                    if not self.harness_synthetic_git_baseline:
+                        raise HarborTaskError(
+                            f"task {task.id!r} has no [metadata].base_commit_hash "
+                            "and no git repository is readable at the image working "
+                            "directory, /app, or /testbed: "
+                            f"{(discovered.stderr or discovered.stdout).strip()[:1000]} "
+                            "(pass --harness-synthetic-git-baseline to create a "
+                            "synthetic single-commit baseline from the image's "
+                            "current working tree)"
+                        )
+                    base_commit = _synthesize_git_baseline(workspace, workdir, task.id)
+                    logger.info(
+                        "Synthesized runtime harness base commit for %s at %s: %s",
+                        task.id,
+                        workdir,
+                        base_commit,
                     )
-                workdir = repo_path
-                head = workspace.execute_command("git rev-parse HEAD", cwd=workdir)
-                base_commit = (head.stdout or "").strip()
-                if head.exit_code != 0 or not base_commit:
-                    raise HarborTaskError(
-                        f"task {task.id!r} has no [metadata].base_commit_hash "
-                        "and its repository HEAD is not a readable git commit: "
-                        f"{(head.stderr or head.stdout).strip()[:1000]}"
+                else:
+                    workdir = repo_path
+                    head = workspace.execute_command("git rev-parse HEAD", cwd=workdir)
+                    base_commit = (head.stdout or "").strip()
+                    if head.exit_code != 0 or not base_commit:
+                        raise HarborTaskError(
+                            f"task {task.id!r} has no [metadata].base_commit_hash "
+                            "and its repository HEAD is not a readable git commit: "
+                            f"{(head.stderr or head.stdout).strip()[:1000]}"
+                        )
+                    logger.info(
+                        "Resolved runtime harness base commit for %s from %s HEAD: %s",
+                        task.id,
+                        workdir,
+                        base_commit,
                     )
-                logger.info(
-                    "Resolved runtime harness base commit for %s from %s HEAD: %s",
-                    task.id,
-                    workdir,
-                    base_commit,
-                )
             adapter = DockerContainerWorkspace.attach(
                 image=image,
                 container_id=container_id,
@@ -301,6 +359,17 @@ def build_harbor_harness_parser():
     """Parser for ``harbor-infer-harnesses`` (Harbor args + harness args)."""
     parser = build_parser()
     add_harness_args(parser)
+    parser.add_argument(
+        "--harness-synthetic-git-baseline",
+        action="store_true",
+        default=False,
+        help=(
+            "If a task declares no [metadata].base_commit_hash and its image "
+            "has no readable git repository, create a synthetic single-commit "
+            "git baseline of the image's current working tree before running "
+            "the harness. The commit contains no upstream history."
+        ),
+    )
     return parser
 
 
@@ -387,6 +456,7 @@ def main() -> None:
         verifier_timeout_override=args.verifier_timeout,
         detach_docker_logs=not args.no_detach_docker_logs,
         harness_config=harness_config,
+        harness_synthetic_git_baseline=args.harness_synthetic_git_baseline,
     )
     evaluator.run(on_result=get_default_on_result_writer(evaluator.output_path))
     logger.info("Harbor harness evaluation completed!")
