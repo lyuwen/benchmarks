@@ -368,6 +368,59 @@ def test_collect_skips_malformed_history(tmp_path: Path, capsys) -> None:
     assert "skipping unreadable audit history" in capsys.readouterr().err
 
 
+def test_collect_falls_back_to_older_readable_history(tmp_path: Path) -> None:
+    root = tmp_path / "runs"
+    old = _write(
+        root,
+        "00000",
+        "audit",
+        "inst",
+        _history("inst", stage="audit", marker="old"),
+        execution="20260101T000000-old",
+    )
+    broken = (
+        root
+        / "00000"
+        / "audit"
+        / "inst"
+        / "openai"
+        / "cfg"
+        / "trials"
+        / "inst"
+        / "attempt-1"
+        / "20260102T000000-new"
+        / "history.json"
+    )
+    broken.parent.mkdir(parents=True)
+    broken.write_text("{not json", encoding="utf-8")
+    os.utime(old, ns=(1_000_000_000, 1_000_000_000))
+    os.utime(broken, ns=(2_000_000_000, 2_000_000_000))
+    _write(
+        root,
+        "00000",
+        "solve",
+        "inst",
+        _history("inst", stage="solve", reward=0.0),
+    )
+
+    all_output = tmp_path / "all.jsonl"
+    stats = collect.collect_histories(
+        [_pattern(root, "audit")],
+        [_pattern(root, "solve")],
+        output=all_output,
+        failed_output=tmp_path / "failed.jsonl",
+        passed_output=tmp_path / "passed.jsonl",
+    )
+
+    assert stats.skipped == 1
+    assert stats.audit_histories == 1
+    audit_records = [
+        record for record in _records(all_output) if record["stage"] == "audit"
+    ]
+    assert len(audit_records) == 1
+    assert "audit answer old" in json.dumps(audit_records[0]["messages"])
+
+
 def test_main_rejects_same_output_files(tmp_path: Path) -> None:
     with pytest.raises(SystemExit) as exc_info:
         collect.main(

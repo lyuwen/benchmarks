@@ -31,6 +31,10 @@ before globbing (preserving zero padding).  Quote patterns so the shell does not
 expand the brackets, and pass ``--audit-pattern`` / ``--solve-pattern`` more
 than once to collect several roots.
 
+Memory: paths are indexed first and histories are loaded one instance pair at a
+time, so peak memory is bounded by the largest single audit/solve history (plus
+the small path index), not by the whole run.
+
 Example::
 
     python scripts/collect_harbor_audit_solve_histories.py \\
@@ -205,57 +209,81 @@ def is_passed_history(history: dict[str, Any] | None) -> bool:
     return _solve_reward(history) == PASSED_REWARD
 
 
-def _load_histories(
+def _instance_id_from_path(path: Path) -> str | None:
+    """Return the Harbor instance directory from ``.../trials/<id>/...``."""
+    parts = path.parts
+    if "trials" in parts:
+        index = parts.index("trials")
+        if index + 1 < len(parts):
+            return parts[index + 1]
+    return None
+
+
+def _read_history(path: Path, *, stage: str) -> dict[str, Any] | None:
+    """Read one history object, reporting and skipping malformed files."""
+    try:
+        history = orjson.loads(path.read_bytes())
+    except (OSError, orjson.JSONDecodeError) as exc:
+        print(
+            f"warning: skipping unreadable {stage} history {path}: {exc}",
+            file=sys.stderr,
+        )
+        return None
+    if not isinstance(history, dict):
+        print(
+            f"warning: skipping non-object {stage} history {path}",
+            file=sys.stderr,
+        )
+        return None
+    return history
+
+
+def _index_paths(
     paths: Sequence[Path], *, stage: str
-) -> tuple[dict[str, _LoadedHistory], int, int]:
-    """Load histories and select the latest one per instance for ``stage``.
+) -> tuple[dict[str, list[tuple[int, Path]]], int]:
+    """Index history paths by instance without retaining history contents.
 
-    Returns ``(selected_by_instance, duplicates_dropped, skipped)``.
+    Returns ``(candidates_by_instance, skipped)`` where each candidate list is
+    sorted newest-first by modification time and path.  This keeps peak memory
+    bounded to one history per pass during output writing instead of retaining
+    every history in the run.
     """
-    by_instance: dict[str, list[_LoadedHistory]] = {}
+    index: dict[str, list[tuple[int, Path]]] = {}
     skipped = 0
-
-    for path in tqdm(
-        paths,
-        total=len(paths),
-        desc=f"Loading {stage} histories",
-        unit="file",
-        disable=None,
-    ):
-        try:
-            history = orjson.loads(path.read_bytes())
-        except (OSError, orjson.JSONDecodeError) as exc:
-            skipped += 1
-            print(
-                f"warning: skipping unreadable {stage} history {path}: {exc}",
-                file=sys.stderr,
-            )
-            continue
-        if not isinstance(history, dict):
-            skipped += 1
-            print(
-                f"warning: skipping non-object {stage} history {path}",
-                file=sys.stderr,
-            )
-            continue
-
+    for path in paths:
         try:
             mtime_ns = path.stat().st_mtime_ns
         except OSError:
             mtime_ns = 0
-        instance_id = _instance_id(history, path)
-        by_instance.setdefault(instance_id, []).append(
-            _LoadedHistory(path=path, history=history, mtime_ns=mtime_ns)
-        )
+        instance_id = _instance_id_from_path(path)
+        if instance_id is None:
+            history = _read_history(path, stage=stage)
+            if history is None:
+                skipped += 1
+                continue
+            instance_id = _instance_id(history, path)
+        index.setdefault(instance_id, []).append((mtime_ns, path))
 
-    selected: dict[str, _LoadedHistory] = {}
-    duplicates = 0
-    for instance_id, entries in by_instance.items():
-        selected[instance_id] = max(
-            entries, key=lambda item: (item.mtime_ns, str(item.path))
+    for candidates in index.values():
+        candidates.sort(key=lambda item: (item[0], str(item[1])), reverse=True)
+    return index, skipped
+
+
+def _select_history(
+    candidates: Sequence[tuple[int, Path]], *, stage: str
+) -> tuple[_LoadedHistory | None, int]:
+    """Load the newest readable candidate for one instance and pass."""
+    skipped = 0
+    for mtime_ns, path in candidates:
+        history = _read_history(path, stage=stage)
+        if history is None:
+            skipped += 1
+            continue
+        return (
+            _LoadedHistory(path=path, history=history, mtime_ns=mtime_ns),
+            skipped,
         )
-        duplicates += len(entries) - 1
-    return selected, duplicates, skipped
+    return None, skipped
 
 
 def _record(
@@ -302,12 +330,8 @@ def collect_histories(
     audit_paths = glob_history_paths(expanded_audit, jobs=jobs)
     solve_paths = glob_history_paths(expanded_solve, jobs=jobs)
 
-    audit_by_instance, audit_duplicates, audit_skipped = _load_histories(
-        audit_paths, stage=STAGE_AUDIT
-    )
-    solve_by_instance, solve_duplicates, solve_skipped = _load_histories(
-        solve_paths, stage=STAGE_SOLVE
-    )
+    audit_index, audit_index_skipped = _index_paths(audit_paths, stage=STAGE_AUDIT)
+    solve_index, solve_index_skipped = _index_paths(solve_paths, stage=STAGE_SOLVE)
 
     output_path = Path(output)
     failed_path = Path(failed_output)
@@ -315,7 +339,13 @@ def collect_histories(
     for path in (output_path, failed_path, passed_path):
         path.parent.mkdir(parents=True, exist_ok=True)
 
-    instance_ids = sorted(set(audit_by_instance) | set(solve_by_instance))
+    candidate_ids = sorted(set(audit_index) | set(solve_index))
+    instances = 0
+    audit_histories = 0
+    solve_histories = 0
+    audit_duplicates = 0
+    solve_duplicates = 0
+    skipped = audit_index_skipped + solve_index_skipped
     paired = 0
     audit_only = 0
     solve_only = 0
@@ -331,14 +361,32 @@ def collect_histories(
         passed_path.open("wb") as passed_handle,
     ):
         for instance_id in tqdm(
-            instance_ids,
-            total=len(instance_ids),
+            candidate_ids,
+            total=len(candidate_ids),
             desc="Writing paired histories",
             unit="instance",
             disable=None,
         ):
-            audit = audit_by_instance.get(instance_id)
-            solve = solve_by_instance.get(instance_id)
+            audit_candidates = audit_index.get(instance_id, [])
+            solve_candidates = solve_index.get(instance_id, [])
+            audit, audit_skipped = _select_history(audit_candidates, stage=STAGE_AUDIT)
+            solve, solve_skipped = _select_history(solve_candidates, stage=STAGE_SOLVE)
+            skipped += audit_skipped + solve_skipped
+            audit_duplicates += (
+                len(audit_candidates) - (1 if audit is not None else 0) - audit_skipped
+            )
+            solve_duplicates += (
+                len(solve_candidates) - (1 if solve is not None else 0) - solve_skipped
+            )
+
+            if audit is None and solve is None:
+                continue
+            instances += 1
+            if audit is not None:
+                audit_histories += 1
+            if solve is not None:
+                solve_histories += 1
+
             if audit is not None and solve is not None:
                 paired += 1
             elif audit is not None:
@@ -398,11 +446,11 @@ def collect_histories(
         expanded_solve_patterns=len(expanded_solve),
         matched_audit_paths=len(audit_paths),
         matched_solve_paths=len(solve_paths),
-        audit_histories=len(audit_by_instance),
-        solve_histories=len(solve_by_instance),
+        audit_histories=audit_histories,
+        solve_histories=solve_histories,
         audit_duplicates_dropped=audit_duplicates,
         solve_duplicates_dropped=solve_duplicates,
-        instances=len(instance_ids),
+        instances=instances,
         paired_instances=paired,
         audit_only_instances=audit_only,
         solve_only_instances=solve_only,
@@ -411,7 +459,7 @@ def collect_histories(
         failed_written=failed_written,
         passed_written=passed_written,
         passed_instances=passed_instances,
-        skipped=audit_skipped + solve_skipped,
+        skipped=skipped,
     )
 
 
