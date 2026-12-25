@@ -147,6 +147,7 @@ Key options:
 | `--agent-timeout`, `--verifier-timeout` | Job-level overrides of the task budgets (also useful for smoke tests). |
 | `--workspace-memory-limit` | Fallback Docker memory limit when a task omits `memory_mb` (default `14g`, `HARBOR_WORKSPACE_MEMORY_LIMIT`). |
 | `HARBOR_WORKSPACE_STARTUP_TIMEOUT` | Seconds to wait for the injected agent server health endpoint (default `180`). |
+| `HARBOR_MAX_CONTAINER_CPUS` | Clamp Docker `--cpus` when a task's `[environment].cpus` exceeds the CPUs available to Docker (e.g. 8 requested on a 4-CPU node); unset/`0` disables. The task config/fingerprint is unchanged and the cap is recorded in `trial.effective_settings.container_cpu_cap`. |
 
 ### Image registry prefix
 

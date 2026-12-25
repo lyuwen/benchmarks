@@ -65,6 +65,7 @@ from benchmarks.harbor.task import (
 from benchmarks.harbor.verifier_sandbox import image_workdir
 from benchmarks.harbor.workspace import (
     HarborDockerWorkspace,
+    container_cpu_limit,
     ensure_local_image,
     read_local_digest,
     resolve_effective_workdir,
@@ -1008,6 +1009,7 @@ class HarborEvaluation(Evaluation):
             "image_built": image.built,
             "workdir": workdir,
             "cpus": task.config.environment.cpus,
+            "container_cpu_cap": container_cpu_limit(),
             "memory_mb": task.config.environment.memory_mb,
             "workspace_memory_limit": self.workspace_memory_limit,
             "storage_mb": task.config.environment.storage_mb,

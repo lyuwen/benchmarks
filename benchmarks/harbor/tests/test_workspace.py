@@ -8,6 +8,8 @@ from benchmarks.harbor.verifier_sandbox import rewrite_dockerfile_from
 from benchmarks.harbor.workspace import (
     ExecOutcome,
     build_agent_server_env,
+    cap_container_cpus,
+    container_cpu_limit,
     docker_run_flags,
     has_registry_host,
     resolve_effective_workdir,
@@ -150,6 +152,42 @@ def test_docker_run_flags_fall_back_to_memory_limit() -> None:
     )
     assert "--memory 14g" in " ".join(flags)
     assert "--cpus" not in flags
+
+
+def test_container_cpu_cap_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("HARBOR_MAX_CONTAINER_CPUS", raising=False)
+    assert container_cpu_limit() is None
+    assert cap_container_cpus(8) == 8
+
+    monkeypatch.setenv("HARBOR_MAX_CONTAINER_CPUS", "4")
+    assert container_cpu_limit() == 4
+    assert cap_container_cpus(8) == 4
+    assert cap_container_cpus(2) == 2
+    assert cap_container_cpus(None) is None
+
+    flags = docker_run_flags(
+        name="n",
+        plugin_container_name="p",
+        host_port=1,
+        platform="linux/amd64",
+        env={},
+        cpus=8,
+        memory_mb=None,
+        memory_limit="14g",
+    )
+    assert "--cpus 4" in " ".join(flags)
+
+
+def test_container_cpu_cap_env_rejects_invalid_or_zero(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("HARBOR_MAX_CONTAINER_CPUS", "not-a-number")
+    assert container_cpu_limit() is None
+    assert cap_container_cpus(8) == 8
+
+    monkeypatch.setenv("HARBOR_MAX_CONTAINER_CPUS", "0")
+    assert container_cpu_limit() is None
+    assert cap_container_cpus(8) == 8
 
 
 def test_build_agent_server_env_with_variant() -> None:

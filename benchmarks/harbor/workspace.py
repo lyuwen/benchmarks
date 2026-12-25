@@ -60,6 +60,44 @@ CONVERSATIONS_DIR = "/tmp/harbor/conversations"
 BASH_EVENTS_DIR = "/tmp/harbor/bash_events"
 
 
+def container_cpu_limit() -> int | None:
+    """Return the optional ``HARBOR_MAX_CONTAINER_CPUS`` host CPU cap.
+
+    Large benchmark nodes and local workstations differ in available CPUs.  A
+    task may request more CPUs than the Docker daemon exposes (for example
+    ``[environment].cpus = 8`` on a 4-CPU node), which makes ``docker run
+    --cpus`` fail before the trial can start.  Setting this variable clamps the
+    container limit without rewriting the task specification or its fingerprint.
+    """
+    raw = os.getenv("HARBOR_MAX_CONTAINER_CPUS", "").strip()
+    if not raw:
+        return None
+    try:
+        limit = int(raw)
+    except ValueError:
+        logger.warning(
+            "Ignoring invalid HARBOR_MAX_CONTAINER_CPUS=%r (expected an integer)",
+            raw,
+        )
+        return None
+    return limit if limit > 0 else None
+
+
+def cap_container_cpus(cpus: int | None) -> int | None:
+    """Clamp a task CPU request to ``HARBOR_MAX_CONTAINER_CPUS`` when set."""
+    if not cpus:
+        return cpus
+    limit = container_cpu_limit()
+    if limit is not None and cpus > limit:
+        logger.warning(
+            "Capping container CPUs from %d to %d (HARBOR_MAX_CONTAINER_CPUS)",
+            cpus,
+            limit,
+        )
+        return limit
+    return cpus
+
+
 # ---------------------------------------------------------------------------
 # Pure helpers (unit-tested without Docker)
 # ---------------------------------------------------------------------------
@@ -205,6 +243,7 @@ def docker_run_flags(
     for key, value in env.items():
         flags += ["-e", f"{key}={value}"]
     flags += ["-p", f"{host_port}:{AGENT_SERVER_PORT}"]
+    cpus = cap_container_cpus(cpus)
     if cpus:
         flags += ["--cpus", str(cpus)]
     if memory_mb:
@@ -442,8 +481,9 @@ class HarborDockerWorkspace(DockerWorkspace):
         extra_flags = ["--volumes-from", plugin_name]
         for key, value in env.items():
             extra_flags += ["-e", f"{key}={value}"]
-        if self.cpus:
-            extra_flags += ["--cpus", str(self.cpus)]
+        effective_cpus = cap_container_cpus(self.cpus)
+        if effective_cpus:
+            extra_flags += ["--cpus", str(effective_cpus)]
         # The agent server runs from the image root; tool commands use the
         # Harbor-effective working directory through RemoteWorkspace.
         extra_flags += ["-w", "/"]
@@ -896,6 +936,8 @@ __all__ = [
     "AGENT_SERVER_PORT",
     "BASH_EVENTS_DIR",
     "CONVERSATIONS_DIR",
+    "cap_container_cpus",
+    "container_cpu_limit",
     "ensure_local_image",
     "ExecOutcome",
     "HarborDockerWorkspace",
