@@ -22,6 +22,12 @@ changes). ``trajectory_type`` and ``trajectory_id`` are root columns;
 ``trajectory_index`` and the remaining history entries are folded into the
 serialized ``metadata`` column.
 
+When a history carries a ``stage`` value (for example ``audit`` or ``solve``
+from ``collect_harbor_audit_solve_histories.py``), the stage is included in
+``trajectory_id`` so trajectory rows from the two passes of the same instance
+cannot collide.  The stage itself is folded into ``metadata`` like other
+non-schema history fields.
+
 Loss masks: ``trajectory`` rows copy each message's ``loss_mask`` from the
 original ``messages`` transcript (lookup keyed by role/content/tool-call ids).
 When the transcript has no annotation for a message, assistants default to
@@ -250,6 +256,11 @@ def extract_trajectory_rows(history):
         Entries that would produce empty messages are skipped.
     """
     instance_id = history.get("instance_id", "unknown")
+    stage = history.get("stage")
+    stage_suffix = (
+        f"-{stage.strip()}" if isinstance(stage, str) and stage.strip() else ""
+    )
+    trajectory_prefix = f"{instance_id}{stage_suffix}"
     loss_mask_lookup = _build_loss_mask_lookup(history.get("messages"))
     # Keys emitted by earlier trajectory rows: a post-compaction segment replays
     # the preserved history, so those messages must not be trained twice.
@@ -264,7 +275,7 @@ def extract_trajectory_rows(history):
             base,
             trajectory_type=TRAJECTORY_TYPE,
             trajectory_index=0,
-            trajectory_id=f"{instance_id}-{TRAJECTORY_TYPE}-0",
+            trajectory_id=f"{trajectory_prefix}-{TRAJECTORY_TYPE}-0",
         )
         return [_normalize_row(row)]
 
@@ -297,7 +308,7 @@ def extract_trajectory_rows(history):
             entry_type = TRAJECTORY_TYPE
         row["trajectory_type"] = entry_type
         row["trajectory_index"] = index
-        row["trajectory_id"] = f"{instance_id}-{entry_type}-{index}"
+        row["trajectory_id"] = f"{trajectory_prefix}-{entry_type}-{index}"
         rows.append(_normalize_row(row))
     return rows
 
