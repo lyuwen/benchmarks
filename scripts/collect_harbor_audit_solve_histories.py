@@ -26,20 +26,30 @@ the second pass as replayed duplicates, zeroing their loss masks.  Keeping one
 history per pass lets the existing flattener process each pass unchanged; the
 flattener includes ``stage`` in ``trajectory_id`` so the rows cannot collide.
 
-Numeric index ranges such as ``[00000-04932]`` in either pattern are expanded
-before globbing (preserving zero padding).  Quote patterns so the shell does not
-expand the brackets, and pass ``--audit-pattern`` / ``--solve-pattern`` more
-than once to collect several roots.
+Numeric index ranges such as ``[00000-04932]`` are expanded before globbing
+(preserving zero padding).  The usual two-round layout differs only in the
+``audit``/``solve`` directory, so pass one ``--pattern`` containing the literal
+``{stage}`` placeholder; it is expanded to both passes::
 
-Memory: paths are indexed first and histories are loaded one instance pair at a
-time, so peak memory is bounded by the largest single audit/solve history (plus
-the small path index), not by the whole run.
+    'logs/RUN/[00000-04932]/{stage}/**/trials/*/attempt-*/*/history.json'
+
+Explicit ``--audit-pattern`` / ``--solve-pattern`` flags remain available when
+the roots really differ.  Quote patterns so the shell does not expand brackets.
+
+Memory: histories are never loaded into memory.  Paths are indexed by
+``trials/<instance>`` (the naming pattern of Harbor trial directories), the
+solve reward is read from the small sibling
+``verifier/meta.json`` / ``reward.json`` / ``reward.txt`` files, and each
+history is streamed line-by-line from its harness-written ``indent=2`` JSON into
+a compact JSONL line with provenance fields injected at the top level.  Peak
+memory is therefore bounded by a line buffer and the path index, not by the
+~5k trajectories.  The streaming compactor expects the pretty-printed history
+layout written by ``_write_history`` (``json.dumps(..., indent=2)``).
 
 Example::
 
     python scripts/collect_harbor_audit_solve_histories.py \\
-      --audit-pattern 'logs/RUN/[00000-04932]/audit/**/trials/*/attempt-*/*/history.json' \\
-      --solve-pattern 'logs/RUN/[00000-04932]/solve/**/trials/*/attempt-*/*/history.json' \\
+      --pattern 'logs/RUN/[00000-04932]/{stage}/**/trials/*/attempt-*/*/history.json' \\
       --output audit_solve_histories.jsonl \\
       --failed-output audit_solve_failed.jsonl \\
       --passed-output audit_solve_passed.jsonl
@@ -62,7 +72,7 @@ import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any, BinaryIO, Iterable, Sequence
 
 import orjson
 from tqdm import tqdm
@@ -74,8 +84,10 @@ DEFAULT_PASSED_OUTPUT = "audit_solve_passed.jsonl"
 PASSED_REWARD = 1.0
 STAGE_AUDIT = "audit"
 STAGE_SOLVE = "solve"
+STAGE_PLACEHOLDER = "{stage}"
 
 _INDEX_RANGE = re.compile(r"\[(\d+)-(\d+)\]")
+_JSON_WS = b" \t\r\n"
 
 
 @dataclass(frozen=True)
@@ -100,13 +112,6 @@ class CollectStats:
     passed_written: int
     passed_instances: int
     skipped: int
-
-
-@dataclass(frozen=True)
-class _LoadedHistory:
-    path: Path
-    history: dict[str, Any]
-    mtime_ns: int
 
 
 def expand_index_ranges(pattern: str) -> list[str]:
@@ -149,6 +154,20 @@ def expand_patterns(patterns: Iterable[str]) -> list[str]:
     return expanded
 
 
+def expand_stage_patterns(
+    patterns: Iterable[str],
+) -> tuple[list[str], list[str]]:
+    """Expand one glob containing ``{stage}`` into audit and solve patterns."""
+    audit: list[str] = []
+    solve: list[str] = []
+    for pattern in patterns:
+        if STAGE_PLACEHOLDER not in pattern:
+            raise ValueError(f"pattern must contain {STAGE_PLACEHOLDER!r}: {pattern!r}")
+        audit.append(pattern.replace(STAGE_PLACEHOLDER, STAGE_AUDIT))
+        solve.append(pattern.replace(STAGE_PLACEHOLDER, STAGE_SOLVE))
+    return audit, solve
+
+
 def glob_history_paths(
     expanded_patterns: Sequence[str], *, jobs: int | None = None
 ) -> list[Path]:
@@ -174,39 +193,58 @@ def glob_history_paths(
     return sorted(paths)
 
 
-def _instance_id(history: dict[str, Any], path: Path) -> str:
-    """Return the history's instance id, falling back to the trial path."""
-    value = history.get("instance_id")
-    if isinstance(value, str) and value.strip():
-        return value.strip()
-
-    parts = path.parts
-    if "trials" in parts:
-        index = parts.index("trials")
-        if index + 1 < len(parts):
-            return parts[index + 1]
-    return path.parent.name or "unknown"
-
-
-def _solve_reward(history: dict[str, Any] | None) -> float | None:
-    """Extract the solve verifier reward, or ``None`` when absent/non-numeric."""
-    if not isinstance(history, dict):
+def _coerce_reward(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    test_result = history.get("test_result")
-    if not isinstance(test_result, dict):
-        return None
-    verifier = test_result.get("verifier")
-    if not isinstance(verifier, dict):
-        return None
-    reward = verifier.get("reward")
-    if isinstance(reward, bool) or not isinstance(reward, (int, float)):
-        return None
-    return float(reward)
+    return float(value)
 
 
-def is_passed_history(history: dict[str, Any] | None) -> bool:
-    """Return whether the solve verifier reward is exactly ``1.0``."""
-    return _solve_reward(history) == PASSED_REWARD
+def _solve_reward_from_path(history_path: Path | None) -> float | None:
+    """Read the solve reward from the sibling verifier artifacts.
+
+    The history path is ``.../trials/<id>/attempt-<n>/<exec>/history.json``;
+    Harbor writes the small reward files under the sibling ``verifier/``
+    directory.  Using them avoids reading the much larger solve history merely
+    to decide whether the instance passed.
+    """
+    if history_path is None:
+        return None
+    verifier_dir = history_path.parent / "verifier"
+
+    meta_path = verifier_dir / "meta.json"
+    if meta_path.is_file():
+        try:
+            meta = orjson.loads(meta_path.read_bytes())
+        except (OSError, orjson.JSONDecodeError):
+            meta = None
+        if isinstance(meta, dict):
+            reward = _coerce_reward(meta.get("reward"))
+            if reward is not None:
+                return reward
+            rewards = meta.get("rewards")
+            if isinstance(rewards, dict):
+                reward = _coerce_reward(rewards.get("reward"))
+                if reward is not None:
+                    return reward
+
+    reward_json = verifier_dir / "reward.json"
+    if reward_json.is_file():
+        try:
+            rewards = orjson.loads(reward_json.read_bytes())
+        except (OSError, orjson.JSONDecodeError):
+            rewards = None
+        if isinstance(rewards, dict):
+            reward = _coerce_reward(rewards.get("reward"))
+            if reward is not None:
+                return reward
+
+    reward_txt = verifier_dir / "reward.txt"
+    if reward_txt.is_file():
+        try:
+            return float(reward_txt.read_text(encoding="utf-8").strip())
+        except (OSError, ValueError):
+            return None
+    return None
 
 
 def _instance_id_from_path(path: Path) -> str | None:
@@ -219,34 +257,44 @@ def _instance_id_from_path(path: Path) -> str | None:
     return None
 
 
-def _read_history(path: Path, *, stage: str) -> dict[str, Any] | None:
-    """Read one history object, reporting and skipping malformed files."""
+def _history_is_streamable(path: Path) -> bool:
+    """Check the cheap invariants of the harness's pretty-printed history JSON.
+
+    ``_write_history`` writes ``json.dumps(..., indent=2)``, so the first
+    non-whitespace byte is ``{`` followed by a newline and the last
+    non-whitespace byte is the closing ``}``.  This validation reads only the
+    first/last few kilobytes; it does not parse the large trajectory payload.
+    """
     try:
-        history = orjson.loads(path.read_bytes())
-    except (OSError, orjson.JSONDecodeError) as exc:
-        print(
-            f"warning: skipping unreadable {stage} history {path}: {exc}",
-            file=sys.stderr,
-        )
-        return None
-    if not isinstance(history, dict):
-        print(
-            f"warning: skipping non-object {stage} history {path}",
-            file=sys.stderr,
-        )
-        return None
-    return history
+        with path.open("rb") as handle:
+            prefix = handle.read(8192)
+            if not prefix:
+                return False
+            stripped = prefix.lstrip(_JSON_WS)
+            if not stripped.startswith(b"{"):
+                return False
+            rest = stripped[1:].lstrip(b" \t")
+            if not (rest.startswith(b"\n") or rest.startswith(b"\r\n")):
+                return False
+            handle.seek(0, os.SEEK_END)
+            size = handle.tell()
+            if size < 2:
+                return False
+            handle.seek(max(0, size - 8192))
+            tail = handle.read().rstrip(_JSON_WS)
+            return bool(tail) and tail.endswith(b"}")
+    except OSError:
+        return False
 
 
 def _index_paths(
-    paths: Sequence[Path], *, stage: str
+    paths: Sequence[Path],
 ) -> tuple[dict[str, list[tuple[int, Path]]], int]:
     """Index history paths by instance without retaining history contents.
 
     Returns ``(candidates_by_instance, skipped)`` where each candidate list is
-    sorted newest-first by modification time and path.  This keeps peak memory
-    bounded to one history per pass during output writing instead of retaining
-    every history in the run.
+    sorted newest-first by modification time and path.  Only paths and mtimes
+    are kept; history payloads are streamed later, one file at a time.
     """
     index: dict[str, list[tuple[int, Path]]] = {}
     skipped = 0
@@ -257,11 +305,13 @@ def _index_paths(
             mtime_ns = 0
         instance_id = _instance_id_from_path(path)
         if instance_id is None:
-            history = _read_history(path, stage=stage)
-            if history is None:
-                skipped += 1
-                continue
-            instance_id = _instance_id(history, path)
+            skipped += 1
+            print(
+                f"warning: skipping history path without trials/<instance> "
+                f"layout: {path}",
+                file=sys.stderr,
+            )
+            continue
         index.setdefault(instance_id, []).append((mtime_ns, path))
 
     for candidates in index.values():
@@ -269,25 +319,74 @@ def _index_paths(
     return index, skipped
 
 
-def _select_history(
+def _select_history_path(
     candidates: Sequence[tuple[int, Path]], *, stage: str
-) -> tuple[_LoadedHistory | None, int]:
-    """Load the newest readable candidate for one instance and pass."""
+) -> tuple[Path | None, int]:
+    """Pick the newest streamable history for one instance and pass."""
     skipped = 0
-    for mtime_ns, path in candidates:
-        history = _read_history(path, stage=stage)
-        if history is None:
-            skipped += 1
-            continue
-        return (
-            _LoadedHistory(path=path, history=history, mtime_ns=mtime_ns),
-            skipped,
+    for _mtime_ns, path in candidates:
+        if _history_is_streamable(path):
+            return path, skipped
+        skipped += 1
+        print(
+            f"warning: skipping unreadable {stage} history {path}",
+            file=sys.stderr,
         )
     return None, skipped
 
 
-def _record(
-    history: dict[str, Any],
+def _write_all(handles: Sequence[BinaryIO], text: str) -> None:
+    data = text.encode("utf-8")
+    for handle in handles:
+        handle.write(data)
+
+
+def _stream_history_to_handles(
+    source: Path,
+    handles: Sequence[BinaryIO],
+    metadata: dict[str, Any],
+) -> bool:
+    """Stream one pretty-printed history JSON object as a compact JSONL line.
+
+    The write is streamed line-by-line, so the trajectory/message payload never
+    has to be loaded into memory.  Added provenance fields are inserted at the
+    top level.  On failure, all destination handles are rewound to their
+    pre-record positions.
+    """
+    fragment = orjson.dumps(metadata).decode("utf-8")[1:-1]
+    positions = [handle.tell() for handle in handles]
+    try:
+        with source.open("r", encoding="utf-8", newline="") as handle:
+            saw_open = False
+            wrote_member = False
+            for raw_line in handle:
+                stripped = raw_line.strip()
+                if not stripped:
+                    continue
+                if not saw_open:
+                    if stripped != "{":
+                        raise ValueError("history is not a JSON object")
+                    saw_open = True
+                    _write_all(handles, "{" + fragment)
+                    continue
+                if raw_line.rstrip() == "}" and not raw_line.startswith((" ", "\t")):
+                    _write_all(handles, "}")
+                    _write_all(handles, "\n")
+                    return True
+                if not wrote_member:
+                    _write_all(handles, "," + stripped)
+                    wrote_member = True
+                else:
+                    _write_all(handles, stripped)
+            raise ValueError("history is missing its closing brace")
+    except (OSError, UnicodeDecodeError, ValueError):
+        for handle, position in zip(handles, positions):
+            handle.seek(position)
+            handle.truncate()
+        return False
+
+
+def _record_metadata(
     *,
     stage: str,
     solve_reward: float | None,
@@ -295,18 +394,14 @@ def _record(
     audit_path: Path | None,
     solve_path: Path | None,
 ) -> dict[str, Any]:
-    """Add pair provenance to one selected history object."""
-    record = dict(history)
-    record.update(
-        {
-            "stage": stage,
-            "solve_reward": solve_reward,
-            "solve_passed": passed,
-            "audit_history_path": str(audit_path) if audit_path is not None else None,
-            "solve_history_path": str(solve_path) if solve_path is not None else None,
-        }
-    )
-    return record
+    """Build the top-level provenance fields injected into one history."""
+    return {
+        "stage": stage,
+        "solve_reward": solve_reward,
+        "solve_passed": passed,
+        "audit_history_path": str(audit_path) if audit_path is not None else None,
+        "solve_history_path": str(solve_path) if solve_path is not None else None,
+    }
 
 
 def collect_histories(
@@ -330,8 +425,8 @@ def collect_histories(
     audit_paths = glob_history_paths(expanded_audit, jobs=jobs)
     solve_paths = glob_history_paths(expanded_solve, jobs=jobs)
 
-    audit_index, audit_index_skipped = _index_paths(audit_paths, stage=STAGE_AUDIT)
-    solve_index, solve_index_skipped = _index_paths(solve_paths, stage=STAGE_SOLVE)
+    audit_index, audit_index_skipped = _index_paths(audit_paths)
+    solve_index, solve_index_skipped = _index_paths(solve_paths)
 
     output_path = Path(output)
     failed_path = Path(failed_output)
@@ -369,77 +464,101 @@ def collect_histories(
         ):
             audit_candidates = audit_index.get(instance_id, [])
             solve_candidates = solve_index.get(instance_id, [])
-            audit, audit_skipped = _select_history(audit_candidates, stage=STAGE_AUDIT)
-            solve, solve_skipped = _select_history(solve_candidates, stage=STAGE_SOLVE)
+            audit_path, audit_skipped = _select_history_path(
+                audit_candidates, stage=STAGE_AUDIT
+            )
+            solve_path, solve_skipped = _select_history_path(
+                solve_candidates, stage=STAGE_SOLVE
+            )
             skipped += audit_skipped + solve_skipped
             audit_duplicates += (
-                len(audit_candidates) - (1 if audit is not None else 0) - audit_skipped
+                len(audit_candidates)
+                - (1 if audit_path is not None else 0)
+                - audit_skipped
             )
             solve_duplicates += (
-                len(solve_candidates) - (1 if solve is not None else 0) - solve_skipped
+                len(solve_candidates)
+                - (1 if solve_path is not None else 0)
+                - solve_skipped
             )
 
-            if audit is None and solve is None:
+            if audit_path is None and solve_path is None:
                 continue
-            instances += 1
-            if audit is not None:
-                audit_histories += 1
-            if solve is not None:
-                solve_histories += 1
-
-            if audit is not None and solve is not None:
-                paired += 1
-            elif audit is not None:
-                audit_only += 1
-            else:
-                solve_only += 1
-
-            solve_reward = _solve_reward(solve.history if solve is not None else None)
+            solve_reward = _solve_reward_from_path(solve_path)
             passed = solve_reward == PASSED_REWARD
-            if passed:
-                passed_instances += 1
+            targets = [
+                output_handle,
+                passed_handle if passed else failed_handle,
+            ]
 
-            records: list[dict[str, Any]] = []
-            if audit is not None:
-                records.append(
-                    _record(
-                        audit.history,
+            audit_ok = False
+            solve_ok = False
+            if audit_path is not None:
+                if _stream_history_to_handles(
+                    audit_path,
+                    targets,
+                    _record_metadata(
                         stage=STAGE_AUDIT,
                         solve_reward=solve_reward,
                         passed=passed,
-                        audit_path=audit.path,
-                        solve_path=solve.path if solve is not None else None,
+                        audit_path=audit_path,
+                        solve_path=solve_path,
+                    ),
+                ):
+                    audit_ok = True
+                    audit_written += 1
+                    if passed:
+                        passed_written += 1
+                    else:
+                        failed_written += 1
+                else:
+                    skipped += 1
+                    print(
+                        f"warning: skipping unreadable {STAGE_AUDIT} history "
+                        f"{audit_path}",
+                        file=sys.stderr,
                     )
-                )
-            if solve is not None:
-                records.append(
-                    _record(
-                        solve.history,
+
+            if solve_path is not None:
+                if _stream_history_to_handles(
+                    solve_path,
+                    targets,
+                    _record_metadata(
                         stage=STAGE_SOLVE,
                         solve_reward=solve_reward,
                         passed=passed,
-                        audit_path=audit.path if audit is not None else None,
-                        solve_path=solve.path,
-                    )
-                )
-
-            for record in records:
-                line = orjson.dumps(record)
-                output_handle.write(line)
-                output_handle.write(b"\n")
-                if record["stage"] == STAGE_AUDIT:
-                    audit_written += 1
-                else:
+                        audit_path=audit_path,
+                        solve_path=solve_path,
+                    ),
+                ):
+                    solve_ok = True
                     solve_written += 1
-
-                if not passed:
-                    failed_handle.write(line)
-                    failed_handle.write(b"\n")
-                    failed_written += 1
+                    if passed:
+                        passed_written += 1
+                    else:
+                        failed_written += 1
                 else:
-                    passed_handle.write(line)
-                    passed_handle.write(b"\n")
-                    passed_written += 1
+                    skipped += 1
+                    print(
+                        f"warning: skipping unreadable {STAGE_SOLVE} history "
+                        f"{solve_path}",
+                        file=sys.stderr,
+                    )
+
+            if audit_ok or solve_ok:
+                instances += 1
+                if audit_ok:
+                    audit_histories += 1
+                if solve_ok:
+                    solve_histories += 1
+                if audit_ok and solve_ok:
+                    paired += 1
+                elif audit_ok:
+                    audit_only += 1
+                else:
+                    solve_only += 1
+            if passed and solve_ok:
+                passed_instances += 1
 
     return CollectStats(
         expanded_audit_patterns=len(expanded_audit),
@@ -467,29 +586,41 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
             "Collect paired Harbor audit and solve history.json files, writing "
-            "one record per pass for every instance and a solve-failed subset."
+            "one record per pass for every instance plus solve-passed/failed "
+            "subsets."
         )
+    )
+    parser.add_argument(
+        "--pattern",
+        action="append",
+        metavar="GLOB",
+        help=(
+            "Single history glob containing the literal placeholder {stage}, "
+            "for example "
+            "'logs/RUN/[00000-04932]/{stage}/**/trials/*/attempt-*/*/history.json'. "
+            "It is expanded to the audit and solve patterns. Numeric ranges "
+            "like [00000-04932] are expanded before globbing. Repeat to "
+            "collect multiple roots."
+        ),
     )
     parser.add_argument(
         "--audit-pattern",
         action="append",
-        required=True,
+        default=None,
         metavar="GLOB",
         help=(
-            "Audit history glob pattern. Numeric ranges like [00000-04932] are "
-            "expanded before globbing. Quote the pattern for the shell and "
-            "repeat the option to collect multiple roots."
+            "Explicit audit history glob pattern (alternative to --pattern). "
+            "Use with --solve-pattern."
         ),
     )
     parser.add_argument(
         "--solve-pattern",
         action="append",
-        required=True,
+        default=None,
         metavar="GLOB",
         help=(
-            "Solve history glob pattern. Numeric ranges like [00000-04932] are "
-            "expanded before globbing. Quote the pattern for the shell and "
-            "repeat the option to collect multiple roots."
+            "Explicit solve history glob pattern (alternative to --pattern). "
+            "Use with --audit-pattern."
         ),
     )
     parser.add_argument(
@@ -542,10 +673,24 @@ def main(argv: list[str] | None = None) -> int:
             "--output, --failed-output and --passed-output must be different files"
         )
 
+    audit_patterns = list(args.audit_pattern or [])
+    solve_patterns = list(args.solve_pattern or [])
+    if args.pattern:
+        try:
+            stage_audit, stage_solve = expand_stage_patterns(args.pattern)
+        except ValueError as exc:
+            parser.error(str(exc))
+        audit_patterns.extend(stage_audit)
+        solve_patterns.extend(stage_solve)
+    if not audit_patterns or not solve_patterns:
+        parser.error(
+            "provide --pattern with {stage}, or both --audit-pattern and --solve-pattern"
+        )
+
     try:
         stats = collect_histories(
-            args.audit_pattern,
-            args.solve_pattern,
+            audit_patterns,
+            solve_patterns,
             output=args.output,
             failed_output=args.failed_output,
             passed_output=args.passed_output,

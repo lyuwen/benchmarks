@@ -107,7 +107,22 @@ def _write(
         / "history.json"
     )
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(history), encoding="utf-8")
+    path.write_text(json.dumps(history, indent=2) + "\n", encoding="utf-8")
+    if stage == "solve":
+        reward = None
+        test_result = history.get("test_result")
+        if isinstance(test_result, dict):
+            verifier = test_result.get("verifier")
+            if isinstance(verifier, dict):
+                reward = verifier.get("reward")
+        if isinstance(reward, (int, float)) and not isinstance(reward, bool):
+            verifier_dir = path.parent / "verifier"
+            verifier_dir.mkdir(parents=True, exist_ok=True)
+            (verifier_dir / "reward.txt").write_text(f"{reward}\n", encoding="utf-8")
+            (verifier_dir / "meta.json").write_text(
+                json.dumps({"reward": reward, "status": "scored"}),
+                encoding="utf-8",
+            )
     return path
 
 
@@ -135,6 +150,14 @@ def test_expand_index_ranges_preserves_zero_padding() -> None:
         "00001/x",
         "00002/x",
     ]
+
+
+def test_expand_stage_patterns() -> None:
+    audit, solve = collect.expand_stage_patterns(
+        ["logs/[00000-00009]/{stage}/**/history.json"]
+    )
+    assert audit == ["logs/[00000-00009]/audit/**/history.json"]
+    assert solve == ["logs/[00000-00009]/solve/**/history.json"]
 
 
 def test_collect_pairs_and_filters_by_solve_reward(tmp_path: Path) -> None:
@@ -419,6 +442,65 @@ def test_collect_falls_back_to_older_readable_history(tmp_path: Path) -> None:
     ]
     assert len(audit_records) == 1
     assert "audit answer old" in json.dumps(audit_records[0]["messages"])
+
+
+def test_solve_reward_is_read_from_verifier_path(tmp_path: Path) -> None:
+    root = tmp_path / "runs"
+    _write(root, "00000", "audit", "inst", _history("inst", stage="audit"))
+    solve_path = _write(root, "00000", "solve", "inst", _history("inst", stage="solve"))
+    verifier_dir = solve_path.parent / "verifier"
+    verifier_dir.mkdir(parents=True)
+    (verifier_dir / "meta.json").write_text(
+        json.dumps({"reward": 1.0, "status": "scored"}),
+        encoding="utf-8",
+    )
+
+    all_output = tmp_path / "all.jsonl"
+    stats = collect.collect_histories(
+        [_pattern(root, "audit")],
+        [_pattern(root, "solve")],
+        output=all_output,
+        failed_output=tmp_path / "failed.jsonl",
+        passed_output=tmp_path / "passed.jsonl",
+    )
+
+    assert stats.passed_instances == 1
+    solve_record = next(
+        record for record in _records(all_output) if record["stage"] == "solve"
+    )
+    assert solve_record["solve_reward"] == 1.0
+    assert solve_record["solve_passed"] is True
+
+
+def test_main_accepts_stage_pattern(tmp_path: Path) -> None:
+    root = tmp_path / "runs"
+    _write(root, "00000", "audit", "inst", _history("inst", stage="audit"))
+    _write(
+        root,
+        "00000",
+        "solve",
+        "inst",
+        _history("inst", stage="solve", reward=0.0),
+    )
+    all_output = tmp_path / "all.jsonl"
+    exit_code = collect.main(
+        [
+            "--pattern",
+            _pattern(root, "{stage}"),
+            "-o",
+            str(all_output),
+            "--failed-output",
+            str(tmp_path / "failed.jsonl"),
+            "--passed-output",
+            str(tmp_path / "passed.jsonl"),
+        ]
+    )
+
+    assert exit_code == 0
+    assert [(r["instance_id"], r["stage"]) for r in _records(all_output)] == [
+        ("inst", "audit"),
+        ("inst", "solve"),
+    ]
 
 
 def test_main_rejects_same_output_files(tmp_path: Path) -> None:
