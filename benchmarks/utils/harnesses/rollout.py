@@ -45,6 +45,12 @@ ROLLOUT_SESSION_TYPE = "rollout_session"
 ROLLOUT_SCHEMA_VERSION = 2
 DEFAULT_ROLLOUT_PORT = 30001
 HEALTH_POLL_INTERVAL_SEC = 0.2
+# The server's finish handler drains in-flight turns for `finish_wait_sec`
+# before it can reply. The client request timeout must be strictly larger than
+# that drain window, otherwise a harness that exits while a model call is still
+# in flight turns a normal harness-level failure into a control-endpoint timeout
+# and retries the whole instance.
+FINISH_REQUEST_GRACE_SEC = 60.0
 
 # Client-side LiteLLM provider prefixes that are not part of the model name the
 # OpenAI-compatible backend expects.
@@ -415,12 +421,15 @@ class RolloutManager:
         """Drain in-flight turns and write the final export (idempotent)."""
         if self._finished_summary is not None:
             return self._finished_summary
-        code, payload = self._request(
-            f"{self.base_url}/rollout/finish",
-            method="POST",
-            payload={},
-            timeout=timeout if timeout is not None else 120.0,
-        )
+        try:
+            code, payload = self._request(
+                f"{self.base_url}/rollout/finish",
+                method="POST",
+                payload={},
+                timeout=timeout if timeout is not None else 120.0,
+            )
+        except OSError as exc:
+            raise RolloutManagerError(f"finish request failed: {exc}") from exc
         if code != 200:
             raise RolloutManagerError(
                 f"rollout-manager finish request failed with HTTP {code}: {payload}"
@@ -459,7 +468,7 @@ class RolloutManager:
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
         try:
             if exc_type is None:
-                self.finish(self.config.finish_wait_sec + 60.0)
+                self.finish(self.config.finish_wait_sec + FINISH_REQUEST_GRACE_SEC)
         except RolloutManagerError:
             logger.warning("Failed to finalize rollout session cleanly")
         finally:

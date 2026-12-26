@@ -41,6 +41,7 @@ from benchmarks.utils.harnesses.history_io import (
     write_json_atomic,
 )
 from benchmarks.utils.harnesses.rollout import (
+    FINISH_REQUEST_GRACE_SEC,
     RolloutManager,
     RolloutManagerConfig,
     RolloutManagerError,
@@ -388,7 +389,7 @@ def run_harness_instance(
     finally:
         _restore_project_memory(workspace, memory)
         try:
-            manager.finish(config.rollout_finish_timeout_sec)
+            manager.finish(config.rollout_finish_timeout_sec + FINISH_REQUEST_GRACE_SEC)
         except RolloutManagerError as exc:
             warnings.append(f"rollout-manager finish failed: {exc}")
             logger.warning("rollout-manager finish failed for %s: %s", instance_id, exc)

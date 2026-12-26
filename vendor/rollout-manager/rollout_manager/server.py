@@ -59,6 +59,7 @@ import re
 import secrets
 import time
 from collections import OrderedDict
+from collections.abc import Awaitable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -187,6 +188,14 @@ class Config:
     # reasoning items). Same modes/truncation as the upstream logger.
     log_client_requests: str = "off"
     log_client_max_chars: int = 20000
+    # Streaming clients often have a short response-header/body idle timeout
+    # (for example Node's undici defaults to five minutes). The proxy keeps
+    # calling the upstream non-streaming, so a slow model call would otherwise
+    # stay silent long enough for that client timeout to fire. For streaming
+    # requests we send the SSE headers after this delay, then a comment line
+    # every `sse_heartbeat_interval_sec` until the upstream reply arrives.
+    sse_early_header_delay_sec: float = 60.0
+    sse_heartbeat_interval_sec: float = 15.0
 
     @property
     def upstream_base(self) -> str:
@@ -555,6 +564,63 @@ class RolloutProxy:
         except ValueError as exc:
             raise UpstreamError(502, str(exc)) from exc
 
+    async def _fetch_upstream(
+        self,
+        request: web.Request,
+        upstream: Awaitable[tuple[dict[str, Any], dict[str, Any]]],
+        *,
+        streaming: bool,
+        protocol: str,
+    ) -> tuple[web.StreamResponse | None, tuple[dict[str, Any], dict[str, Any]] | None]:
+        """Await one upstream call while keeping a streaming client alive.
+
+        When the call outlives ``sse_early_header_delay_sec`` and the client
+        asked for a stream, send the SSE preamble and a comment-line heartbeat
+        every ``sse_heartbeat_interval_sec``. Client HTTP stacks commonly abort
+        a streaming request after five silent minutes (Node/undici's default
+        headers/body timeout), which would otherwise kill slow model calls
+        merely because the proxy buffers the whole upstream reply.
+
+        Returns ``(early_response, result)``. ``early_response`` is None until
+        the preamble goes out, so fast failures still become normal HTTP error
+        responses. If the upstream fails after the preamble, the failure is
+        rendered as a protocol-native SSE error and the result is None.
+        """
+        if not streaming:
+            return None, await upstream
+        task = asyncio.ensure_future(upstream)
+        early: web.StreamResponse | None = None
+        try:
+            done, _ = await asyncio.wait({task}, timeout=self.config.sse_early_header_delay_sec)
+            if done:
+                return None, task.result()
+            early = _sse_response()
+            await early.prepare(request)
+            while not task.done():
+                done, _ = await asyncio.wait({task}, timeout=self.config.sse_heartbeat_interval_sec)
+                if not done:
+                    try:
+                        await early.write(b": keep-alive\n\n")
+                    except ConnectionError:
+                        # The client went away; keep draining the upstream so
+                        # the turn can still be captured in the final export.
+                        pass
+            try:
+                return early, task.result()
+            except UpstreamError as exc:
+                logger.warning("upstream error after SSE preamble (%s): %s", exc.status, exc.message[:400])
+                await _write_stream_error(early, protocol, exc.status, exc.message)
+                return early, None
+            except Exception:
+                logger.exception("unexpected error after SSE preamble for %s", request.path)
+                await _write_stream_error(early, protocol, 500, "internal error in rollout manager")
+                return early, None
+        except BaseException:
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            raise
+
     @staticmethod
     def _turn_record(
         request: web.Request,
@@ -591,8 +657,24 @@ class RolloutProxy:
 
         async with self._turn():
             started = time.monotonic()
-            data, effective_request = await self._post_chat(request, body)
-            reply = self._parse_reply(data)
+            early, fetched = await self._fetch_upstream(
+                request,
+                self._post_chat(request, body),
+                streaming=stream,
+                protocol="chat",
+            )
+            if fetched is None:
+                assert early is not None
+                return early
+            data, effective_request = fetched
+            try:
+                reply = self._parse_reply(data)
+            except UpstreamError as exc:
+                if early is None:
+                    raise
+                assert early is not None
+                await _write_stream_error(early, "chat", exc.status, exc.message)
+                return early
             self.capture.record(
                 protocol="chat",
                 prompt_messages=prompt_messages,
@@ -606,7 +688,7 @@ class RolloutProxy:
                 ),
             )
             if stream:
-                return await _stream_chat(request, reply)
+                return await _stream_chat(request, reply, out=early)
             # Chat-Completions is the capture wire format, so the upstream reply
             # is forwarded untouched (including ids/usage the client expects).
             return web.json_response(data)
@@ -624,8 +706,24 @@ class RolloutProxy:
 
         async with self._turn():
             started = time.monotonic()
-            data, effective_request = await self._post_chat(request, upstream_body)
-            reply = self._parse_reply(data)
+            early, fetched = await self._fetch_upstream(
+                request,
+                self._post_chat(request, upstream_body),
+                streaming=stream,
+                protocol="anthropic",
+            )
+            if fetched is None:
+                assert early is not None
+                return early
+            data, effective_request = fetched
+            try:
+                reply = self._parse_reply(data)
+            except UpstreamError as exc:
+                if early is None:
+                    raise
+                assert early is not None
+                await _write_stream_error(early, "anthropic", exc.status, exc.message)
+                return early
             self.capture.record(
                 protocol="anthropic",
                 prompt_messages=prompt_messages,
@@ -640,7 +738,7 @@ class RolloutProxy:
             )
             response = chat_to_anthropic_response(reply, model=body.get("model") or self.config.model)
             if stream:
-                return await _stream_anthropic(request, response)
+                return await _stream_anthropic(request, response, out=early)
             return web.json_response(response)
 
     async def handle_anthropic_count_tokens(self, request: web.Request) -> web.StreamResponse:
@@ -672,8 +770,24 @@ class RolloutProxy:
 
         async with self._turn():
             started = time.monotonic()
-            data, effective_request = await self._post_chat(request, upstream_body)
-            reply = self._parse_reply(data)
+            early, fetched = await self._fetch_upstream(
+                request,
+                self._post_chat(request, upstream_body),
+                streaming=stream,
+                protocol="responses",
+            )
+            if fetched is None:
+                assert early is not None
+                return early
+            data, effective_request = fetched
+            try:
+                reply = self._parse_reply(data)
+            except UpstreamError as exc:
+                if early is None:
+                    raise
+                assert early is not None
+                await _write_stream_error(early, "responses", exc.status, exc.message)
+                return early
             self.capture.record(
                 protocol="responses",
                 prompt_messages=prompt_messages,
@@ -695,7 +809,7 @@ class RolloutProxy:
                 ),
             )
             if stream:
-                return await _stream_responses(request, response)
+                return await _stream_responses(request, response, out=early)
             return web.json_response(response)
 
     async def handle_get_response(self, request: web.Request) -> web.StreamResponse:
@@ -847,9 +961,48 @@ async def _write_sse(out: web.StreamResponse, payload: dict[str, Any], *, event:
     await out.write(f"{prefix}data: {json.dumps(payload, ensure_ascii=False)}\n\n".encode())
 
 
-async def _stream_chat(request: web.Request, reply: ChatReply) -> web.StreamResponse:
-    out = _sse_response()
-    await out.prepare(request)
+async def _write_stream_error(
+    out: web.StreamResponse,
+    protocol: str,
+    status: int,
+    message: str,
+) -> None:
+    """Render an upstream failure in the SSE shape the client's protocol expects."""
+    if protocol == "anthropic":
+        await _write_sse(
+            out,
+            {"type": "error", "error": {"type": "api_error", "message": message}},
+            event="error",
+        )
+    elif protocol == "responses":
+        await _write_sse(
+            out,
+            {
+                "type": "response.failed",
+                "sequence_number": 0,
+                "response": {
+                    "status": "failed",
+                    "error": {"code": str(status), "message": message},
+                },
+            },
+            event="response.failed",
+        )
+    else:
+        await out.write(
+            f"event: error\ndata: {json.dumps({'error': {'message': message, 'type': 'upstream_error', 'code': status}}, ensure_ascii=False)}\n\n".encode()
+        )
+    await out.write_eof()
+
+
+async def _stream_chat(
+    request: web.Request,
+    reply: ChatReply,
+    *,
+    out: web.StreamResponse | None = None,
+) -> web.StreamResponse:
+    if out is None:
+        out = _sse_response()
+        await out.prepare(request)
     completion_id = reply.response_id or f"chatcmpl_{secrets.token_hex(12)}"
     created = int(time.time())
     model = reply.model or "rollout-manager"
@@ -878,9 +1031,15 @@ async def _stream_chat(request: web.Request, reply: ChatReply) -> web.StreamResp
     return out
 
 
-async def _stream_anthropic(request: web.Request, response: dict[str, Any]) -> web.StreamResponse:
-    out = _sse_response()
-    await out.prepare(request)
+async def _stream_anthropic(
+    request: web.Request,
+    response: dict[str, Any],
+    *,
+    out: web.StreamResponse | None = None,
+) -> web.StreamResponse:
+    if out is None:
+        out = _sse_response()
+        await out.prepare(request)
     start_message = dict(response)
     start_message["content"] = []
     start_message["stop_reason"] = None
@@ -930,9 +1089,15 @@ async def _stream_anthropic(request: web.Request, response: dict[str, Any]) -> w
     return out
 
 
-async def _stream_responses(request: web.Request, response: dict[str, Any]) -> web.StreamResponse:
-    out = _sse_response()
-    await out.prepare(request)
+async def _stream_responses(
+    request: web.Request,
+    response: dict[str, Any],
+    *,
+    out: web.StreamResponse | None = None,
+) -> web.StreamResponse:
+    if out is None:
+        out = _sse_response()
+        await out.prepare(request)
     sequence = 0
 
     async def emit(event: str, payload: dict[str, Any]) -> None:
@@ -1071,6 +1236,18 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--finish-wait-sec", type=float, default=30.0, help="How long finish waits for in-flight turns."
     )
+    parser.add_argument(
+        "--sse-early-header-delay-sec",
+        type=float,
+        default=60.0,
+        help="How long a streaming request may wait for the upstream before SSE headers are sent.",
+    )
+    parser.add_argument(
+        "--sse-heartbeat-interval-sec",
+        type=float,
+        default=15.0,
+        help="Interval between SSE keep-alive comments while waiting for the upstream.",
+    )
     parser.add_argument("--max-turns", type=int, default=None, help="Optional session turn cap.")
     parser.add_argument("--max-connections", type=int, default=512, help="Upstream connection pool size.")
     parser.add_argument(
@@ -1170,6 +1347,8 @@ def main(argv: list[str] | None = None) -> None:
         port=args.port,
         request_timeout_sec=args.request_timeout_sec,
         finish_wait_sec=args.finish_wait_sec,
+        sse_early_header_delay_sec=args.sse_early_header_delay_sec,
+        sse_heartbeat_interval_sec=args.sse_heartbeat_interval_sec,
         max_turns=args.max_turns,
         max_connections=args.max_connections,
         chars_per_token=args.chars_per_token,

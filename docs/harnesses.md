@@ -1091,6 +1091,11 @@ Reference effects:
 - Requests are always made non-streaming to the upstream and re-rendered as SSE
   by the proxy; the proxy also serves `/v1/messages/count_tokens` with a
   character-based estimate (no tokenizer on the capture path).
+- For streaming clients, the proxy sends SSE headers after a short delay and a
+  `: keep-alive` comment every 15 seconds until the upstream reply arrives. Slow
+  model calls therefore cannot trip the client stack's own silent-response
+  timeout (for example Node/undici's default five-minute headers/body timeout)
+  before the benchmark's configured request timeout.
 
 ## Manual smoke test
 
@@ -1208,6 +1213,8 @@ issue), while a trajectory's strict `messages` intentionally omit
 | `Cannot create /opt/harness` | The image user cannot write `/opt`; pass `--harness-install-dir /tmp/harness-dist` |
 | Upstream 400 / unsupported params | The backend must accept Chat-Completions with function tools; try `--harness-model` pinning, `--harness-bare`, or disable provider betas (`--harness-header` / LLM-config headers) |
 | `rollout-manager did not become healthy ... (timed out)` while its log shows it running | The host-side control request was routed through an `http_proxy`/`all_proxy` in your shell. Control traffic bypasses proxies (and the manager subprocess gets `NO_PROXY` for loopback), so update to the current revision; the error now prints a TCP probe and the proxy environment. If it persists, check the host firewall for the Docker bridge and `--rollout-bind-host` |
+| Model calls fail after roughly five minutes with `UND_ERR_HEADERS_TIMEOUT` / `Request timed out` while the proxy log shows no response yet | The proxy now sends SSE headers/heartbeats for streaming requests; if you still see a client-side five-minute timeout, confirm the harness actually requested a stream and that the proxy is the current vendored build |
+| Instance is retried as `timed out` even though the harness log shows a normal harness-level failure | The finish request silently timed out because its client timeout matched the server's in-flight drain window. The runner now gives the finish request a grace period and reports finish transport failures as warnings |
 | Proxy unreachable from container | Use the default Docker bridge; `--rollout-bind-host` can pin the host interface |
 | Empty patch / zero captures | Harness never reached the model (check `logs/*.harness.jsonl` and `logs/*.rollout-manager.log`); the instance is scored unresolved |
 
