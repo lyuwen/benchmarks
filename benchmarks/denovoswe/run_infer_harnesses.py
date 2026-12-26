@@ -553,7 +553,7 @@ class DeNovoSWEHarnessEvaluation(DeNovoSWEEvaluation):
                 "Harness inference supports --workspace docker only: the harness "
                 "must execute inside the task container"
             )
-        image_url = str(instance.data.get("image_url") or "")
+        image_url = str(instance.data.get("image_url") or "").lower()
         if not image_url:
             raise ValueError(
                 f"Instance {instance.id} has no 'image_url' field in dataset"

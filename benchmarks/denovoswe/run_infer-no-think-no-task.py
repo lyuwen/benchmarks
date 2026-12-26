@@ -224,7 +224,7 @@ class DeNovoSWEEvaluation(Evaluation):
         forward_env: list[str] | None = None,
     ) -> RemoteWorkspace:
         """Prepare workspace from the dataset's image_url field."""
-        image_url = instance.data.get("image_url", "")
+        image_url = str(instance.data.get("image_url") or "").lower()
         if not image_url:
             raise ValueError(
                 f"Instance {instance.id} has no 'image_url' field in dataset"
