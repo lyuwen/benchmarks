@@ -29,7 +29,7 @@ from typing import Any
 import jinja2
 
 from benchmarks.utils.execution_judge import ExecutionBasedJudge
-from benchmarks.utils.harnesses.base import create_harness
+from benchmarks.utils.harnesses.base import InstalledHarness, create_harness
 from benchmarks.utils.harnesses.config import HarnessConfig
 from benchmarks.utils.harnesses.distribution import ensure_distribution
 from benchmarks.utils.harnesses.history_io import (
@@ -85,7 +85,13 @@ GIT_AUTHOR_EMAIL = "evaluation@openhands.dev"
 
 @dataclass
 class HarnessRunRequest:
-    """Task-specific inputs for one harness run."""
+    """Task-specific inputs for one harness run.
+
+    ``label`` distinguishes several harness runs of the same instance/attempt
+    inside one container (for example implementation, review and fix passes).
+    It is appended to the rollout/log file names and the rollout-manager
+    session id.
+    """
 
     instance: EvalInstance
     attempt: int
@@ -96,6 +102,7 @@ class HarnessRunRequest:
     max_iterations: int
     conversation_timeout: float | None = None
     extra_env: dict[str, str] = field(default_factory=dict)
+    label: str = ""
 
 
 @dataclass
@@ -111,6 +118,22 @@ class HarnessRunResult:
     rollout_export_path: str | None = None
     streamlined_history_path: str | None = None
     warnings: list[str] = field(default_factory=list)
+    installed: InstalledHarness | None = None
+
+
+@dataclass
+class FinalizedHistoryPaths:
+    """Where the history files for one attempt were written."""
+
+    history_path: str
+    streamlined_history_path: str | None
+    streamlined_lite_path: str | None
+
+
+def attempt_file_tag(instance_id: str, attempt: int, label: str = "") -> str:
+    """Stem shared by one attempt's rollout/log file names."""
+    tag = f"{instance_id}.attempt{attempt}"
+    return f"{tag}.{label}" if label else tag
 
 
 @dataclass
@@ -283,8 +306,20 @@ def run_harness_instance(
     judge: ExecutionBasedJudge | None = None,
     manager: RolloutManager | None = None,
     proxy_host: str | None = None,
+    write_files: bool = True,
+    installed: InstalledHarness | None = None,
 ) -> HarnessRunResult:
-    """Run one harness attempt and return the patch plus history payload."""
+    """Run one harness attempt and return the patch plus history payload.
+
+    ``write_files=False`` returns the raw history payload without finalizing or
+    writing the per-attempt history files. Callers that compose several harness
+    runs into one record (for example implementation -> review -> fix) finalize
+    the composed record once with :func:`write_finalized_history`.
+
+    ``installed`` reuses a harness distribution already installed in the
+    container by a previous pass, avoiding a second copy/mount of the portable
+    distribution.
+    """
     instance = request.instance
     instance_id = instance.id
     output_dir = request.output_dir
@@ -294,9 +329,10 @@ def run_harness_instance(
     os.makedirs(logs_dir, exist_ok=True)
 
     warnings: list[str] = []
-    distribution = ensure_distribution(config)
     harness = create_harness(config.name)
-    installed = harness.install(workspace, distribution, config)
+    if installed is None:
+        distribution = ensure_distribution(config)
+        installed = harness.install(workspace, distribution, config)
     memory = _install_home_memory(
         workspace,
         harness,
@@ -331,15 +367,10 @@ def run_harness_instance(
     )
 
     max_turns = config.resolve_max_turns(request.max_iterations)
-    harness_log = os.path.join(
-        logs_dir, f"{instance_id}.attempt{request.attempt}.harness.jsonl"
-    )
-    rollout_export = os.path.join(
-        rollout_dir, f"{instance_id}.attempt{request.attempt}.json"
-    )
-    rollout_log = os.path.join(
-        logs_dir, f"{instance_id}.attempt{request.attempt}.rollout-manager.log"
-    )
+    tag = attempt_file_tag(instance_id, request.attempt, request.label)
+    harness_log = os.path.join(logs_dir, f"{tag}.harness.jsonl")
+    rollout_export = os.path.join(rollout_dir, f"{tag}.json")
+    rollout_log = os.path.join(logs_dir, f"{tag}.rollout-manager.log")
 
     if manager is None:
         manager = _start_rollout_manager(
@@ -347,6 +378,7 @@ def run_harness_instance(
             config=config,
             instance_id=instance_id,
             attempt=request.attempt,
+            label=request.label,
             output_path=rollout_export,
             log_path=rollout_log,
             upstream_url=upstream_url,
@@ -439,12 +471,77 @@ def run_harness_instance(
             "rendered": memory.rendered,
             "restored_after_run": memory.restored,
         }
-    history_path = history_file_path(output_dir, instance_id, request.attempt)
-    streamlined_path = streamlined_history_file_path(
-        output_dir, instance_id, request.attempt
+    if not write_files:
+        logger.info(
+            "Harness run for %s finished without writing files: captures=%s, "
+            "trajectories=%s",
+            instance_id,
+            stats.get("requests"),
+            stats.get("trajectories"),
+        )
+        return HarnessRunResult(
+            git_patch=git_patch,
+            instruction=request.instruction,
+            history=history,
+            history_path=history_file_path(output_dir, instance_id, request.attempt),
+            evaluation=evaluation,
+            metrics=metrics,
+            rollout_export_path=rollout_export if export is not None else None,
+            warnings=warnings,
+            installed=installed,
+        )
+
+    finalized = write_finalized_history(
+        output_dir=output_dir,
+        instance_id=instance_id,
+        attempt=request.attempt,
+        history=history,
+        config=config,
+        warnings=warnings,
     )
+    logger.info(
+        "Harness run for %s finished: patch=%d bytes, captures=%s, trajectories=%s",
+        instance_id,
+        len(git_patch),
+        stats.get("requests"),
+        stats.get("trajectories"),
+    )
+    return HarnessRunResult(
+        git_patch=git_patch,
+        instruction=request.instruction,
+        history=history,
+        history_path=finalized.history_path,
+        streamlined_history_path=finalized.streamlined_history_path,
+        evaluation=evaluation,
+        metrics=metrics,
+        rollout_export_path=rollout_export if export is not None else None,
+        warnings=warnings,
+        installed=installed,
+    )
+
+
+def write_finalized_history(
+    *,
+    output_dir: str,
+    instance_id: str,
+    attempt: int,
+    history: dict[str, Any],
+    config: HarnessConfig,
+    warnings: list[str] | None = None,
+) -> FinalizedHistoryPaths:
+    """Finalize one history payload and write the per-attempt history files.
+
+    The history is mutated in place: reasoning and loss masks are embedded in
+    the messages, stop sequences are re-attached, and relative paths to the
+    streamlined companions are recorded. Streamlining/embedding failures are
+    non-fatal (they are recorded in ``warnings``) because the raw history is
+    still valid training input.
+    """
+    warnings = warnings if warnings is not None else []
+    history_path = history_file_path(output_dir, instance_id, attempt)
+    streamlined_path = streamlined_history_file_path(output_dir, instance_id, attempt)
     streamlined_lite_path = streamlined_lite_history_file_path(
-        output_dir, instance_id, request.attempt
+        output_dir, instance_id, attempt
     )
     streamlined: dict[str, Any] | None = None
     if config.write_streamlined_history:
@@ -497,23 +594,12 @@ def run_harness_instance(
     if streamlined is not None:
         write_json_atomic(streamlined_path, streamlined)
         write_json_atomic(streamlined_lite_path, build_streamlined_lite(streamlined))
-    logger.info(
-        "Harness run for %s finished: patch=%d bytes, captures=%s, trajectories=%s",
-        instance_id,
-        len(git_patch),
-        stats.get("requests"),
-        stats.get("trajectories"),
-    )
-    return HarnessRunResult(
-        git_patch=git_patch,
-        instruction=request.instruction,
-        history=history,
+    return FinalizedHistoryPaths(
         history_path=history_path,
         streamlined_history_path=streamlined_path if streamlined is not None else None,
-        evaluation=evaluation,
-        metrics=metrics,
-        rollout_export_path=rollout_export if export is not None else None,
-        warnings=warnings,
+        streamlined_lite_path=streamlined_lite_path
+        if streamlined is not None
+        else None,
     )
 
 
@@ -650,6 +736,7 @@ def prepare_rollout_manager(
     config: HarnessConfig,
     llm: LLM,
     routing_key: str | None = None,
+    label: str = "",
 ) -> tuple[RolloutManager, str]:
     """Start one capture proxy before the restricted task container exists.
 
@@ -670,15 +757,17 @@ def prepare_rollout_manager(
     logs_dir = os.path.join(output_dir, "logs")
     os.makedirs(rollout_dir, exist_ok=True)
     os.makedirs(logs_dir, exist_ok=True)
-    output_path = os.path.join(rollout_dir, f"{instance_id}.attempt{attempt}.json")
-    log_path = os.path.join(
-        logs_dir, f"{instance_id}.attempt{attempt}.rollout-manager.log"
-    )
+    tag = attempt_file_tag(instance_id, attempt, label)
+    output_path = os.path.join(rollout_dir, f"{tag}.json")
+    log_path = os.path.join(logs_dir, f"{tag}.rollout-manager.log")
+    session_id = f"{instance_id}-attempt{attempt}"
+    if label:
+        session_id = f"{session_id}-{label}"
     bind_host = rollout_bind_host_without_workspace(config)
     manager = RolloutManager(
         RolloutManagerConfig(
             upstream_base_url=upstream_url,
-            session_id=f"{instance_id}-attempt{attempt}",
+            session_id=session_id,
             output_path=output_path,
             log_path=log_path,
             upstream_api_key=upstream_api_key,
@@ -686,6 +775,7 @@ def prepare_rollout_manager(
             metadata={
                 "instance_id": instance_id,
                 "attempt": attempt,
+                "label": label,
                 "harness": config.name,
                 "harness_version": config.version,
                 "upstream_model": upstream_model,
@@ -730,6 +820,7 @@ def _start_rollout_manager(
     config: HarnessConfig,
     instance_id: str,
     attempt: int,
+    label: str = "",
     output_path: str,
     log_path: str,
     upstream_url: str,
@@ -739,9 +830,13 @@ def _start_rollout_manager(
     harness_version: str,
 ) -> RolloutManager:
     bind_host = rollout_bind_host(workspace, config)
+    session_id = f"{instance_id}-attempt{attempt}"
+    if label:
+        session_id = f"{session_id}-{label}"
     metadata = {
         "instance_id": instance_id,
         "attempt": attempt,
+        "label": label,
         "harness": harness_name,
         "harness_version": harness_version,
         "upstream_model": upstream_model,
@@ -749,7 +844,7 @@ def _start_rollout_manager(
     manager = RolloutManager(
         RolloutManagerConfig(
             upstream_base_url=upstream_url,
-            session_id=f"{instance_id}-attempt{attempt}",
+            session_id=session_id,
             output_path=output_path,
             log_path=log_path,
             upstream_api_key=upstream_api_key,
@@ -990,6 +1085,7 @@ def build_history_payload(
     payload: dict[str, Any] = {
         "instance_id": request.instance.id,
         "attempt": request.attempt,
+        "label": request.label,
         "harness": config.name,
         "harness_version": config.version,
         "harness_install_version": installed_version,

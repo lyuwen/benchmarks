@@ -117,6 +117,11 @@ def test_task_prompt_split_and_workflow_templates(task: str) -> None:
         prompt_dir, "workflow-subagents.md", MEMORY_CONTEXT, strict=True
     )
     assert "<development-style>" in subagents
+    assert "Planning subagent" in subagents
+    assert "Implementation subagent" in subagents
+    assert "Review subagent" in subagents
+    assert "Goal-driven execution" in subagents
+    assert "create_goal" in subagents
     assert first_marker in subagents
     assert last_marker in subagents
 
@@ -136,6 +141,11 @@ def test_harbor_workflow_templates_render_without_task_prompt_context() -> None:
         prompt_dir, "workflow-subagents.md", HARBOR_MEMORY_CONTEXT, strict=True
     )
     assert "<development-style>" in subagents
+    assert "Planning subagent" in subagents
+    assert "Implementation subagent" in subagents
+    assert "Review subagent" in subagents
+    assert "Goal-driven execution" in subagents
+    assert "create_goal" in subagents
     assert "Phase 1. READING:" in subagents
     assert "8. FINAL REVIEW" in subagents
     assert "deadbeef" in subagents

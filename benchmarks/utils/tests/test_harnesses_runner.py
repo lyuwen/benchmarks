@@ -883,3 +883,81 @@ def test_canonical_companions_share_selected_history(tmp_path: Path) -> None:
     )
     assert streamlined["marker"] == "attempt 2"
     assert lite["marker"] == "attempt 2"
+
+
+def test_attempt_file_tag_distinguishes_labeled_stages() -> None:
+    assert runner.attempt_file_tag("i1", 2) == "i1.attempt2"
+    assert runner.attempt_file_tag("i1", 2, "review") == "i1.attempt2.review"
+
+
+def test_run_harness_instance_labeled_stage_can_skip_history_files(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _harness, manager, workspace = patch_runner(monkeypatch, tmp_path)
+    captured: dict[str, Any] = {}
+
+    def start(**kwargs: Any) -> FakeManager:
+        captured.update(kwargs)
+        return manager
+
+    def fail_distribution(config: Any) -> Any:
+        raise AssertionError("the installed distribution should be reused")
+
+    monkeypatch.setattr(runner, "_start_rollout_manager", start)
+    monkeypatch.setattr(runner, "ensure_distribution", fail_distribution)
+    installed = SimpleNamespace(version="2.1.331")
+    request = make_request(tmp_path, label="review")
+
+    result = runner.run_harness_instance(
+        request,
+        workspace=cast(Any, workspace),
+        config=HarnessConfig(cache_dir=str(tmp_path / "cache")),
+        llm=make_llm(),
+        write_files=False,
+        installed=installed,
+    )
+
+    assert captured["label"] == "review"
+    assert captured["output_path"].endswith("i1.attempt1.review.json")
+    assert result.installed is installed
+    assert result.history["label"] == "review"
+    assert not Path(result.history_path).exists()
+    assert result.rollout_export_path is not None
+    assert result.rollout_export_path.endswith("i1.attempt1.review.json")
+
+
+def test_prepare_rollout_manager_label_names_session_and_files(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    captured: dict[str, Any] = {}
+
+    class FakeRolloutManager:
+        def __init__(self, config: Any) -> None:
+            captured["config"] = config
+
+        def start(self) -> None:
+            captured["started"] = True
+
+    monkeypatch.setattr(runner, "RolloutManager", FakeRolloutManager)
+    config = HarnessConfig(rollout_bind_host="172.17.0.1")
+    llm = LLM(
+        model="openai/served-model",
+        base_url="http://127.0.0.1:9999",
+        api_key="secret",
+    )
+
+    runner.prepare_rollout_manager(
+        instance_id="i1",
+        attempt=2,
+        output_dir=str(tmp_path),
+        config=config,
+        llm=llm,
+        routing_key="eval-fixed-key",
+        label="review",
+    )
+
+    manager_config = captured["config"]
+    assert manager_config.session_id == "i1-attempt2-review"
+    assert manager_config.output_path.endswith("i1.attempt2.review.json")
+    assert manager_config.log_path.endswith("i1.attempt2.review.rollout-manager.log")
+    assert manager_config.metadata["label"] == "review"

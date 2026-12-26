@@ -358,9 +358,13 @@ files are restored after the run so they never leak into the candidate patch.
 entry point: it puts the task's multi-phase workflow into that memory file and
 switches the user instruction to a lean prompt. Each prompt-template task ships
 `harness-default-memory.j2` (lean prompt), `workflow.md` (default phases) and
-`workflow-subagents.md` (phases plus a small subagent/goal-driven nudge under
-`<development-style>`). `--harness-workflow-style {default,subagents}` selects
-the workflow memory variant and requires `--harness-workflow-in-memory`. Pass
+`workflow-subagents.md` (phases plus a development-style block under
+`<development-style>` that has the lead agent delegate planning,
+implementation, and review to subagents when the harness exposes them, and to
+create a harness goal / keep iterating across goal rounds until the code is
+ready to submit).
+`--harness-workflow-style {default,subagents}` selects the workflow memory
+variant and requires `--harness-workflow-in-memory`. Pass
 `--harness-memory-file` explicitly to override the bundled workflow file; pass a
 custom `--prompt-path` to keep a custom prompt.
 
@@ -369,7 +373,7 @@ custom `--prompt-path` to keep a custom prompt.
 uv run swebench-infer-harnesses .llm_config/model.json \
   --harness claude-code --harness-workflow-in-memory
 
-# Add the subagent/goal-driven nudge to the workflow memory
+# Add the autonomous subagent + goal-loop workflow
 uv run scaleswe-infer-harnesses .llm_config/model.json \
   --harness deepseek-harness --harness-workflow-in-memory \
   --harness-workflow-style subagents
