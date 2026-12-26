@@ -130,10 +130,27 @@ def _patch_workflow(
                 "installed": kwargs["installed"],
             }
         )
+        trajectory_id = f"{request.label}-trace:1"
         return HarnessRunResult(
             git_patch=f"patch-{request.label}",
             instruction=request.instruction,
-            history={"run": {"exit_code": 0}, "messages": []},
+            history={
+                "run": {"exit_code": 0},
+                "messages": [{"role": "user", "content": request.instruction}],
+                "root_trajectory_id": trajectory_id,
+                "trajectories": [
+                    {
+                        "trajectory_id": trajectory_id,
+                        "kind": "conversation",
+                        "messages": [
+                            {"role": "user", "content": request.instruction},
+                            {"role": "assistant", "content": "ok", "loss_mask": 1},
+                        ],
+                        "loss_mask": [0, 1],
+                        "leaf_turn_index": 1,
+                    }
+                ],
+            },
             history_path=str(tmp_path / "unused.history.json.gz"),
             evaluation=None,
             metrics=None,
@@ -210,6 +227,14 @@ def test_review_clean_skips_fix_pass(
         "implement",
         "review1",
     ]
+    assert workflow["root_trajectory_id"] == "implement-trace:1"
+    assert [
+        (trajectory["trajectory_id"], trajectory["workflow_stage_label"])
+        for trajectory in result.history["trajectories"]
+    ] == [
+        ("implement-trace:1", "implement"),
+        ("review1-trace:1", "review1"),
+    ]
     assert patch == "FINAL PATCH"
     assert diffs == [("base000", "impl-commit", "diff")]
     assert result.instruction == "implement it"
@@ -267,6 +292,15 @@ def test_review_flaws_trigger_fix_with_feedback(
         "implement",
         "review1",
         "fix1",
+    ]
+    assert workflow["root_trajectory_id"] == "fix1-trace:1"
+    assert [
+        (trajectory["trajectory_id"], trajectory["workflow_stage_label"])
+        for trajectory in result.history["trajectories"]
+    ] == [
+        ("implement-trace:1", "implement"),
+        ("review1-trace:1", "review1"),
+        ("fix1-trace:1", "fix1"),
     ]
     assert patch == "FINAL PATCH"
     assert diffs == [("base000", "fix-commit", "diff")]

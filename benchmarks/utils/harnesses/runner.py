@@ -1099,6 +1099,11 @@ def build_history_payload(
         "tools": tools,
         "tool_sets": tool_sets,
         "trajectories": (export or {}).get("trajectories") or [],
+        "root_trajectory_id": (
+            main_trajectory_payload.get("trajectory_id")
+            if isinstance(main_trajectory_payload, dict)
+            else None
+        ),
         "request_log": (export or {}).get("request_log") or [],
         "stats": stats,
         "run": run_record,

@@ -614,6 +614,29 @@ def test_main_trajectory_and_tool_sets(tmp_path: Path) -> None:
     assert tool_sets[0][0]["function"]["name"] == "Bash"
 
 
+def test_main_trajectory_prefers_explicit_root_trajectory_id() -> None:
+    export = {
+        "root_trajectory_id": "stage:implement",
+        "trajectories": [
+            {
+                "trajectory_id": "stage:implement",
+                "kind": "conversation",
+                "leaf_turn_index": 1,
+                "messages": [{"role": "user", "content": "implement"}],
+            },
+            {
+                "trajectory_id": "stage:fix",
+                "kind": "conversation",
+                "leaf_turn_index": 50,
+                "messages": [{"role": "user", "content": "fix"}],
+            },
+        ],
+    }
+    trajectory = main_trajectory(export)
+    assert trajectory is not None
+    assert trajectory["trajectory_id"] == "stage:implement"
+
+
 def test_parse_stream_json_result(tmp_path: Path) -> None:
     log = tmp_path / "harness.jsonl"
     log.write_text(

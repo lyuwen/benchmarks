@@ -853,6 +853,11 @@ def main_trajectory(export: dict[str, Any]) -> dict[str, Any] | None:
         and trajectory.get("kind", "conversation") == "conversation"
         and not trajectory.get("exclude_from_training")
     ]
+    preferred = export.get("root_trajectory_id")
+    if preferred:
+        for trajectory in candidates:
+            if str(trajectory.get("trajectory_id")) == str(preferred):
+                return trajectory
     if not candidates:
         return None
     return max(
