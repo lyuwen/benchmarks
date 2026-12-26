@@ -46,6 +46,13 @@ being fetched from GitHub at `uv sync` time.
   logging of the raw agent request before protocol conversion (e.g. Responses
   `input` items), complementing `--log-upstream-requests` for debugging harness
   message conversion. Credential headers are always redacted.
+- Streaming requests whose upstream reply takes longer than
+  `--sse-early-header-delay-sec` get their SSE headers early and a periodic
+  `: keep-alive` comment (`--sse-heartbeat-interval-sec`) while the proxy waits
+  for the non-streaming upstream call. This keeps clients with short silent-
+  response timeouts (Node/undici defaults to five minutes) from aborting slow
+  model calls, without changing the capture path. Fast replies and fast
+  upstream failures still take the original HTTP-status path.
 
 ## Updating / upstreaming
 

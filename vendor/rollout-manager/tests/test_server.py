@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import time
 from pathlib import Path
 
 import aiohttp
@@ -52,6 +53,7 @@ class FakeUpstream:
         self.models_headers: list[dict[str, str]] = []
         self.replies: list[dict] = []
         self.fail_status: int | None = None
+        self.delay: float = 0.0
 
     def reply(self, *, content: str = "", tool_calls=None, finish: str = "stop", reasoning: str | None = None) -> None:
         self.replies.append({"content": content, "tool_calls": tool_calls, "finish": finish, "reasoning": reasoning})
@@ -60,6 +62,8 @@ class FakeUpstream:
         body = await request.json()
         self.requests.append(body)
         self.headers.append(dict(request.headers))
+        if self.delay:
+            await asyncio.sleep(self.delay)
         if self.fail_status is not None:
             return web.json_response({"error": {"message": "upstream exploded"}}, status=self.fail_status)
         if not self.replies:
@@ -309,6 +313,77 @@ def test_chat_streaming_is_rendered_and_captured(tmp_path):
         trajectory = document["trajectories"][0]
         assert trajectory["messages"][-1] == {"role": "assistant", "content": "hello stream"}
         assert trajectory["loss_mask"] == [0, 1]
+
+    asyncio.run(scenario())
+
+
+def test_chat_streaming_sends_headers_and_heartbeats_while_upstream_is_slow(tmp_path):
+    upstream = FakeUpstream()
+    upstream.delay = 0.5
+    upstream.reply(content="slow reply")
+    output = tmp_path / "session.json"
+
+    async def scenario():
+        async with _serve(upstream.app()) as upstream_url:
+            config = _config(
+                upstream_url,
+                output,
+                sse_early_header_delay_sec=0.05,
+                sse_heartbeat_interval_sec=0.02,
+            )
+            async with _serve(build_app(config)) as proxy_url:
+                async with aiohttp.ClientSession() as client:
+                    started = time.monotonic()
+                    response = await client.post(
+                        f"{proxy_url}/v1/chat/completions",
+                        json={"model": "m", "messages": [{"role": "user", "content": "hi"}], "stream": True},
+                    )
+                    headers_elapsed = time.monotonic() - started
+                    raw = await response.text()
+                    # The SSE preamble must arrive well before the upstream reply.
+                    assert headers_elapsed < 0.4
+                    assert raw.startswith(": keep-alive")
+                    events = _parse_sse(raw)
+                    assert events[-1] == ("message", "[DONE]")
+                    chunks = [payload for name, payload in events if payload != "[DONE]"]
+                    content = "".join(chunk["choices"][0]["delta"].get("content", "") for chunk in chunks)
+                    assert content == "slow reply"
+                    await client.post(f"{proxy_url}/rollout/finish")
+
+        document = _load_session(output)
+        assert document["trajectories"][0]["messages"][-1] == {
+            "role": "assistant",
+            "content": "slow reply",
+        }
+
+    asyncio.run(scenario())
+
+
+def test_chat_streaming_renders_slow_upstream_error_as_sse(tmp_path):
+    upstream = FakeUpstream()
+    upstream.delay = 0.3
+    upstream.fail_status = 500
+    output = tmp_path / "session.json"
+
+    async def scenario():
+        async with _serve(upstream.app()) as upstream_url:
+            config = _config(
+                upstream_url,
+                output,
+                sse_early_header_delay_sec=0.05,
+                sse_heartbeat_interval_sec=0.02,
+            )
+            async with _serve(build_app(config)) as proxy_url:
+                async with aiohttp.ClientSession() as client:
+                    response = await client.post(
+                        f"{proxy_url}/v1/chat/completions",
+                        json={"model": "m", "messages": [{"role": "user", "content": "hi"}], "stream": True},
+                    )
+                    assert response.status == 200
+                    raw = await response.text()
+                    assert "event: error" in raw
+                    assert "upstream exploded" in raw
+                    await client.post(f"{proxy_url}/rollout/finish")
 
     asyncio.run(scenario())
 

@@ -114,9 +114,11 @@ class FakeManager:
         self.finished = 0
         self.stopped = 0
         self.finish_error: Exception | None = None
+        self.finish_timeouts: list[float | None] = []
 
     def finish(self, timeout=None):
         self.finished += 1
+        self.finish_timeouts.append(timeout)
         if self.finish_error is not None:
             raise self.finish_error
         return {"session_id": "i1", "turns": 2, "trajectories": 1}
@@ -407,6 +409,7 @@ def test_run_harness_instance_handles_timeout_and_finish_failure(
     assert any("timed out" in warning for warning in result.warnings)
     assert any("finish failed" in warning for warning in result.warnings)
     assert manager.stopped == 1
+    assert manager.finish_timeouts == [180.0]
 
 
 def test_judge_exception_is_not_fatal(

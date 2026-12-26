@@ -334,6 +334,20 @@ def test_manager_finish_http_error(tmp_path: Path) -> None:
         manager.finish(timeout=1)
 
 
+def test_manager_finish_transport_timeout_is_rollout_error(tmp_path: Path) -> None:
+    config = make_config(tmp_path)
+    manager = RolloutManager(
+        config,
+        spawn=cast(Any, lambda argv, *, log_path: (FakeProcess(returncode=None), None)),
+        request=cast(
+            Any,
+            lambda url, **kwargs: (_ for _ in ()).throw(ConnectionError("timed out")),
+        ),
+    )
+    with pytest.raises(RolloutManagerError, match="finish request failed: timed out"):
+        manager.finish(timeout=1)
+
+
 def test_upstream_credentials_strips_prefixes() -> None:
     llm = type(
         "FakeLLM",
