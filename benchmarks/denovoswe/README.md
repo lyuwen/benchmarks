@@ -88,6 +88,22 @@ file. Stage rollout exports are named
 history's `workflow` field records every stage, round verdict, and the final
 implementation commit. The judge runs once on the final implementation patch
 (the original post-clean baseline to the final implementation commit).
+The canonical history files include the trajectories from every completed
+stage (tagged with `workflow_stage_label` / `workflow_stage_kind` /
+`workflow_stage_round`); root `messages`/`tools` stay on the final implementation
+stage, root `evaluation` is the final judge result, and the streamlined-lite
+companion carries per-message `loss_mask` values for all stage trajectories.
+
+To flatten those combined histories into one training row per stage trajectory
+(preserving each stage's own loss mask and copying the final `evaluation` to
+every row as the terminal reward), use the multi-stage extractor:
+
+```bash
+# histories.jsonl contains one canonical history object per line, e.g. the
+# *.history.streamlined-lite.json files concatenated together
+uv run python scripts/extract_review_trajectories_jsonl.py \
+    histories.jsonl review-trajectories.jsonl
+```
 
 The base `denovoswe-infer-harnesses` entry point accepts `--review-pass` to opt
 in; `denovoswe-infer-harnesses-review` enables it by default (`--no-review-pass`

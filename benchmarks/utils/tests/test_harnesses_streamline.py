@@ -324,6 +324,52 @@ def test_streamline_root_messages_from_latest_main_trajectory() -> None:
     assert result["tools"] == [BASH]
 
 
+def test_streamline_prefers_explicit_root_and_keeps_all_stage_trajectories() -> None:
+    first = trajectory(
+        "stage:implement",
+        [SYSTEM, USER, assistant(content="first stage")],
+        [turn(1, 2, trained=True, response=assistant(content="first stage"))],
+        leaf=1,
+        trajectory_index=0,
+    )
+    second = trajectory(
+        "stage:fix",
+        [SYSTEM, USER, assistant(content="second stage")],
+        [turn(1, 2, trained=True, response=assistant(content="second stage"))],
+        leaf=2,
+        trajectory_index=1,
+    )
+    history = {
+        "instance_id": "i1",
+        "trajectories": [first, second],
+        "root_trajectory_id": "stage:implement",
+    }
+
+    result = streamline.streamline_history(history)
+
+    assert (
+        result["streamlined"]["root_messages_from_trajectory_id"] == "stage:implement"
+    )
+    assert result["messages"] == by_id(result)["stage:implement"]["messages"]
+    assert [item["trajectory_id"] for item in result["trajectories"]] == [
+        "stage:implement",
+        "stage:fix",
+    ]
+
+    lite = streamline.build_streamlined_lite(result)
+    assert [item["trajectory_id"] for item in lite["trajectories"]] == [
+        "stage:implement",
+        "stage:fix",
+    ]
+    for item in lite["trajectories"]:
+        assistant_message = next(
+            message
+            for message in item["messages"]
+            if message.get("role") == "assistant"
+        )
+        assert assistant_message["loss_mask"] == 1
+
+
 def test_streamline_keeps_divergent_branches() -> None:
     original_1 = assistant(calls=[call("call_1", "Bash", {"command": "cd /x && ls"})])
     replayed_1 = assistant(calls=[call("call_1", "Bash", {"command": "ls"})])

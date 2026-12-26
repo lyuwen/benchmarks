@@ -22,6 +22,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import copy
 import os
 import shlex
 from pathlib import Path
@@ -196,6 +197,12 @@ def _stage_record(
         "kind": kind,
         "round": round_index or None,
         "rollout_export": rollout_relative,
+        "trajectory_ids": [
+            str(trajectory.get("trajectory_id"))
+            for trajectory in result.history.get("trajectories") or []
+            if isinstance(trajectory, dict) and trajectory.get("trajectory_id")
+        ],
+        "root_trajectory_id": result.history.get("root_trajectory_id"),
         "run": result.history.get("run") or {},
         "warnings": list(result.warnings),
         "git_patch_bytes": len(result.git_patch),
@@ -323,6 +330,7 @@ class DeNovoSWEHarnessEvaluation(DeNovoSWEEvaluation):
         """Run implementation, review, and any requested fix passes."""
         stages: list[dict[str, Any]] = []
         rounds: list[dict[str, Any]] = []
+        stage_results: list[tuple[str, str, int, HarnessRunResult]] = []
         implemented = self._run_stage(
             instance=instance,
             workspace=workspace,
@@ -354,6 +362,7 @@ class DeNovoSWEHarnessEvaluation(DeNovoSWEEvaluation):
                 output_dir=self.metadata.eval_output_dir,
             )
         )
+        stage_results.append(("implement", "implementation", 0, implemented))
 
         for round_index in range(1, self.review_max_rounds + 1):
             review_label = f"review{round_index}"
@@ -420,6 +429,7 @@ class DeNovoSWEHarnessEvaluation(DeNovoSWEEvaluation):
                     output_dir=self.metadata.eval_output_dir,
                 )
             )
+            stage_results.append((review_label, "review", round_index, review_result))
             verdict = parse_review_verdict(
                 safe_read_text(workspace, self.review_verdict_file),
                 extract_final_text(review_result.history),
@@ -503,11 +513,23 @@ class DeNovoSWEHarnessEvaluation(DeNovoSWEEvaluation):
                     output_dir=self.metadata.eval_output_dir,
                 )
             )
+            stage_results.append((fix_label, "fix", round_index, fix_result))
             round_record["fix_stage_label"] = fix_label
 
         final_patch = _git_diff(
             workspace, repo_path, base_commit, implementation_commit
         )
+        combined_trajectories: list[dict[str, Any]] = []
+        for label, kind, round_index, stage_result in stage_results:
+            for trajectory in stage_result.history.get("trajectories") or []:
+                if not isinstance(trajectory, dict):
+                    continue
+                combined = copy.deepcopy(trajectory)
+                combined["workflow_stage_label"] = label
+                combined["workflow_stage_kind"] = kind
+                combined["workflow_stage_round"] = round_index or None
+                combined_trajectories.append(combined)
+        final_result.history["trajectories"] = combined_trajectories
         workflow_warnings: list[str] = []
         for stage in stages:
             for warning in stage.get("warnings") or []:
@@ -519,6 +541,7 @@ class DeNovoSWEHarnessEvaluation(DeNovoSWEEvaluation):
             "review_verdict_file": self.review_verdict_file,
             "final_implementation_label": final_label,
             "final_commit": implementation_commit,
+            "root_trajectory_id": final_result.history.get("root_trajectory_id"),
             "final_patch_bytes": len(final_patch),
             "stages": stages,
             "rounds": rounds,

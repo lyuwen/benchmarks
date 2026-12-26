@@ -803,6 +803,13 @@ uv run harness-flatten-histories histories.jsonl -o flat-raw.jsonl \
 Classifier samples can only be split into a file: when writing the main output
 to stdout, either pass ``-o FILE`` or ``--classifier-output FILE``.
 
+For the derived DeNovoSWE implement→review→fix histories,
+`scripts/extract_review_trajectories_jsonl.py` is the multi-stage counterpart of
+`scripts/extract_trajectories_jsonl.py`: it emits one row per stage trajectory,
+preserves each trajectory's embedded `loss_mask`, treats each workflow stage as
+an independent replay-masking scope, and copies the final root `evaluation` to
+every row as the terminal reward for that instance.
+
 Both tools report progress on stderr (enabled automatically when stderr is a
 TTY). Serial flattening and streamline print periodic status lines such as
 `[flatten] 12.3s histories=2 emitted_main=14 emitted_classifier=3`; `--workers`

@@ -500,8 +500,36 @@ def _latest_conversation_trajectory(
     return max(pool, key=_last_turn_index)
 
 
+def _preferred_root_trajectory(
+    trajectories: list[dict[str, Any]], root_trajectory_id: str | None
+) -> dict[str, Any] | None:
+    """Resolve an explicit root id, including fragments merged into a base."""
+    if not root_trajectory_id:
+        return None
+    preferred = str(root_trajectory_id)
+    for trajectory in trajectories:
+        if str(trajectory.get("trajectory_id")) == preferred:
+            return trajectory
+    for trajectory in trajectories:
+        streamlined = trajectory.get("streamlined")
+        if not isinstance(streamlined, dict):
+            continue
+        merged_from = {
+            str(item) for item in streamlined.get("merged_from_trajectory_ids") or []
+        }
+        merged_from.update(
+            str(item) for item in streamlined.get("absorbed_trajectory_ids") or []
+        )
+        if preferred in merged_from:
+            return trajectory
+    return None
+
+
 def streamline_history(
-    history: dict[str, Any], *, restore_stop_sequences: bool = True
+    history: dict[str, Any],
+    *,
+    restore_stop_sequences: bool = True,
+    root_trajectory_id: str | None = None,
 ) -> dict[str, Any]:
     """Return a copy of ``history`` with fragmented conversations merged."""
     trajectories = [
@@ -629,7 +657,9 @@ def streamline_history(
         streamlined[index] = updated
         loss_mask_embedded += embedded
 
-    root = _latest_conversation_trajectory(streamlined)
+    root = _preferred_root_trajectory(
+        streamlined, root_trajectory_id or history.get("root_trajectory_id")
+    ) or _latest_conversation_trajectory(streamlined)
     merged_summaries = [
         {
             "trajectory_id": trajectory_id,

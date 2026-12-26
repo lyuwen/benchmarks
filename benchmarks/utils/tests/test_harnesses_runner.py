@@ -328,6 +328,7 @@ def test_run_harness_instance_success(
     assert history["run"]["exit_code"] == 0
     assert history["evaluation"] is True
     assert history["repository"]["base_commit"] == "base123"
+    assert history["root_trajectory_id"] == "s:1"
     assert judge.calls[0]["git_patch"].strip() == PATCH.strip()
     # The harness ran inside the container, pointed at the proxy.
     # Finalization also writes a one-line streamlined companion.
@@ -392,6 +393,58 @@ def test_run_harness_instance_warns_when_export_missing(
     assert result.metrics is None
     assert any("rollout export unavailable" in warning for warning in result.warnings)
     assert result.git_patch.strip() == PATCH.strip()
+
+
+def test_write_finalized_history_keeps_explicit_root_across_stages(
+    tmp_path: Path,
+) -> None:
+    implemented = {
+        "trajectory_id": "stage:implement",
+        "kind": "conversation",
+        "leaf_turn_index": 10,
+        "messages": [{"role": "user", "content": "implement"}],
+        "loss_mask": [0],
+    }
+    fixed = {
+        "trajectory_id": "stage:fix",
+        "kind": "conversation",
+        "leaf_turn_index": 1,
+        "messages": [
+            {"role": "user", "content": "fix"},
+            {"role": "assistant", "content": "done"},
+        ],
+        "loss_mask": [0, 1],
+    }
+    history = {
+        "instance_id": "i1",
+        "attempt": 1,
+        "messages": [{"role": "user", "content": "fix"}],
+        "root_trajectory_id": "stage:fix",
+        "trajectories": [implemented, fixed],
+    }
+
+    runner.write_finalized_history(
+        output_dir=str(tmp_path),
+        instance_id="i1",
+        attempt=1,
+        history=history,
+        config=HarnessConfig(cache_dir=str(tmp_path / "cache")),
+    )
+
+    raw = history_io.read_json(runner.history_file_path(str(tmp_path), "i1", 1))
+    assert len(raw["trajectories"]) == 2
+    assert raw["messages"][0]["content"] == "fix"
+    assert raw["messages"][1]["role"] == "assistant"
+    lite = json.loads(
+        (
+            tmp_path / "attempts" / "i1.attempt1.history.streamlined-lite.json"
+        ).read_text()
+    )
+    assert [item["trajectory_id"] for item in lite["trajectories"]] == [
+        "stage:implement",
+        "stage:fix",
+    ]
+    assert lite["messages"][0]["content"] == "fix"
 
 
 def test_run_harness_instance_handles_timeout_and_finish_failure(
