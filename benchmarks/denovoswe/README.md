@@ -56,6 +56,13 @@ both the agent-server path and the blackbox-harness path.
   (Claude Code / DeepSeek Harness) inside the task container, with
   rollout-manager trajectory capture
 
+For harnesses that expose subagent/delegation and goal tools (for example
+DeepSeek Harness), add `--harness-workflow-in-memory
+--harness-workflow-style subagents`: the installed workflow asks the lead agent
+to delegate planning, implementation, and independent review to subagents, and
+to create a task goal and keep working across goal continuation rounds until
+the implementation is ready to submit.
+
 ### Derived review workflow (`denovoswe-infer-harnesses-review`)
 
 [`run_infer_harnesses_review.py`](run_infer_harnesses_review.py) is a derived
